@@ -233,6 +233,7 @@ final class Tickets: ObservableObject {
         let role: String? // yours in the project: "Admin", "Member"…
         var domains: [String] = [] // the sites it's about, set in Rome: "acme.com", "*.acme.com"
         var people: [Person] = [] // who can be @mentioned: everyone who can browse the project
+        var labels: [String] = [] // what the comment boxes suggest
         var id: String { key }
     }
 
@@ -415,7 +416,7 @@ final class Tickets: ObservableObject {
                          lastUsed: ISO.date(t["last_used_at"] as? String), expires: ISO.date(t["expires_at"] as? String))
     }
 
-    /// The projects, then each one's people for @mentions (a project whose people don't load just offers none).
+    /// The projects, then each one's labels and its people for @mentions (what doesn't load just isn't offered).
     private func loadProjects(_ c: RomeClient) async throws {
         var list: [Project] = try await c.list("/projects").compactMap { p in
             let viewer = p["viewer"] as? [String: Any]
@@ -427,6 +428,7 @@ final class Tickets: ObservableObject {
         loadedAt = Date()
         projects = list
         for i in list.indices {
+            list[i].labels = await loadLabels(list[i].key, c)
             guard let page = try? await c.call("GET", "/principals?project=\(list[i].key)&limit=200") else { continue }
             list[i].people = (page["items"] as? [[String: Any]] ?? []).compactMap { p in
                 guard let h = p["handle"] as? String, !h.isEmpty, h != handle else { return nil }
@@ -435,6 +437,16 @@ final class Tickets: ObservableObject {
         }
         projects = list
         Task { await importAll() }
+    }
+
+    /// The labels on the project's new notes, most used first, then those on its issues. Each list is one page.
+    private func loadLabels(_ key: String, _ c: RomeClient) async -> [String] {
+        var names: [String] = []
+        for path in ["/notes/labels?project=\(key)", "/projects/\(key)/labels"] {
+            let page = try? await c.call("GET", path)
+            names += (page?["items"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }
+        }
+        return Labels.clean(names)
     }
 
     // MARK: live updates
@@ -939,6 +951,11 @@ final class ProjectChoices: @unchecked Sendable {
         return all.flatMap(\.people).filter { seen.insert($0.handle).inserted }
     }
 
+    /// The labels to suggest in a comment for `project`.
+    func labels(in project: String?) -> [String] {
+        all.first { $0.key == project }?.labels ?? []
+    }
+
     /// Where a comment is made, for picking its project: the page's host ("shop.acme.com"), or "app:<bundle ID>"
     /// outside the browser. nil when there's nothing to tell places apart by.
     static func place(url: String?, bundleID: String = "") -> String? {
@@ -978,12 +995,12 @@ final class ProjectChoices: @unchecked Sendable {
         return (known(Settings.ticketsProjectKey), nil)
     }
 
-    /// For the web overlay: {projects: [{key, name, people: [{handle, name, agent}]}], project: the pick for this page, why}.
+    /// For the web overlay: {projects: [{key, name, labels, people: [{handle, name, agent}]}], project: the pick for this page, why}.
     func overlayOptions(for place: String?) -> [String: Any] {
         let all = self.all
         guard !all.isEmpty else { return [:] }
         var o: [String: Any] = ["projects": all.map { p in
-            ["key": p.key, "name": p.name, "people": p.people.map { ["handle": $0.handle, "name": $0.name, "agent": $0.agent] }] as [String: Any]
+            ["key": p.key, "name": p.name, "labels": p.labels, "people": p.people.map { ["handle": $0.handle, "name": $0.name, "agent": $0.agent] }] as [String: Any]
         }]
         let pick = pick(for: place)
         o["project"] = pick.project
@@ -1014,7 +1031,9 @@ extension Comment {
         }
         let pageTitle = isWeb ? (anchor["dom"] as? [String: Any])?["page_title"] as? String : anchor("window_title")
         if let pageTitle, !pageTitle.isEmpty { source["page_title"] = String(pageTitle.prefix(255)) }
-        return ["title": noteTitle, "body": noteBody, "kind": "annotation", "source": source, "metafields": fields]
+        var payload: [String: Any] = ["title": noteTitle, "body": noteBody, "kind": "annotation", "source": source, "metafields": fields]
+        if !labels.isEmpty { payload["labels"] = labels }
+        return payload
     }
 
     /// The note's Markdown. Replies are the note's comments; only those from before Rome had them stay in the body.

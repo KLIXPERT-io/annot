@@ -15,6 +15,7 @@ struct Comment: Identifiable {
     var text: String
     var title = "" // the note's title in Triage; empty: the text's first line
     var details = "" // longer description added after posting
+    var labels: [String] = [] // given in the comment box, sent with the note; Rome's own from then on
     var status: String // open | resolved
     var createdAt: Date
     var projectID: String?
@@ -77,6 +78,7 @@ struct Comment: Identifiable {
         d["ticket"] = ticket?.dict
         d["title"] = title.isEmpty ? nil : title
         d["details"] = details.isEmpty ? nil : details
+        d["labels"] = labels.isEmpty ? nil : labels
         d["remote"] = remote ? true : nil
         return d
     }
@@ -95,6 +97,7 @@ struct Comment: Identifiable {
                   ticket: TicketLink(dict: d["ticket"] as? [String: Any]))
         title = d["title"] as? String ?? ""
         details = d["details"] as? String ?? ""
+        labels = d["labels"] as? [String] ?? []
         remote = d["remote"] as? Bool ?? false
     }
 }
@@ -150,12 +153,13 @@ final class CommentStore: ObservableObject, @unchecked Sendable {
     // MARK: writes
 
     @discardableResult
-    func create(text: String, title: String = "", anchor: [String: Any], tempId: String? = nil) -> Comment {
+    func create(text: String, title: String = "", labels: [String] = [], anchor: [String: Any], tempId: String? = nil) -> Comment {
         let project = (anchor["url"] as? String).flatMap { URL(string: $0)?.host } ?? anchor["bundle_id"] as? String
         var c = Comment(id: "cmt_" + String(UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "").prefix(16)),
                         tempId: tempId, author: Settings.authorName, text: text, status: "open", createdAt: Date(),
                         projectID: project, anchor: anchor)
         c.title = title
+        c.labels = Array(Labels.clean(labels).prefix(Labels.maxCount))
         lock.withLock {
             items[c.id] = c
             save(c)

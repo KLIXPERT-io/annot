@@ -244,11 +244,11 @@ final class NativeCapture {
     }
 
     private func openComposer(for t: AXTarget, in view: CaptureView) {
-        let pad: CGFloat = 24, size = CGSize(width: 360 + pad * 2, height: 420 + pad * 2) // room for the title and the @ list
+        let pad: CGFloat = 24, size = CGSize(width: 360 + pad * 2, height: 480 + pad * 2) // room for the title, the labels and a list
         let pick = Tickets.choices.pick(for: ProjectChoices.place(url: t.url, bundleID: t.bundleID))
         let host = FirstClickHostingView(rootView: NativeComposer(author: Settings.authorName, context: t.summary, projects: Tickets.choices.all,
                                                                   project: pick.project, why: pick.why,
-                                                                  onSubmit: { [weak self] in self?.submit($0, title: $1, annotate: $2, project: $3) }))
+                                                                  onSubmit: { [weak self] in self?.submit($0, title: $1, labels: $2, annotate: $3, project: $4) }))
         guard let window = view.window else { return }
         let local = window.convertFromScreen(CGRect(origin: CGPoint(x: click.x, y: Self.primaryHeight - click.y), size: .zero)).origin
         var origin = CGPoint(x: local.x - pad, y: local.y + 32 + pad - size.height) // pin's bottom-left corner on the click
@@ -260,7 +260,7 @@ final class NativeCapture {
         window.makeKey()
     }
 
-    private func submit(_ text: String, title: String, annotate: Bool, project: String?) {
+    private func submit(_ text: String, title: String, labels: [String], annotate: Bool, project: String?) {
         guard let t = target else { return }
         let click = self.click
         finish()
@@ -271,7 +271,7 @@ final class NativeCapture {
             "frame": ["x": t.frame.minX, "y": t.frame.minY, "w": t.frame.width, "h": t.frame.height],
         ]
         if !t.url.isEmpty { anchor["url"] = t.url }
-        let comment = CommentStore.shared.create(text: text, title: title, anchor: anchor)
+        let comment = CommentStore.shared.create(text: text, title: title, labels: labels, anchor: anchor)
         if !Tickets.choices.all.isEmpty { Settings.chooseProject(project, at: ProjectChoices.place(url: t.url, bundleID: t.bundleID)) }
         HUD.show(project.map { "Comment saved · \($0) Triage" } ?? "Comment saved")
         Task.detached {
@@ -388,9 +388,11 @@ struct NativeComposer: View {
     let projects: [Tickets.Project] // empty: not connected, no picker
     @State var project: String? // nil keeps the comment on this Mac
     @State var why: String? // why it's this project ("last used in this app"); nil for the default or once changed
-    let onSubmit: (String, String, Bool, String?) -> Void // text, title, draw on the screenshot, project
+    let onSubmit: (String, String, [String], Bool, String?) -> Void // text, title, labels, draw on the screenshot, project
     @State private var text = ""
     @State private var title = ""
+    @State private var labels: [String] = []
+    @State private var labelDraft = ""
     @State private var mention = MentionState()
     @FocusState private var focused: Bool
 
@@ -456,6 +458,10 @@ struct NativeComposer: View {
                         .lineLimit(1).truncationMode(.middle)
                         .padding(.horizontal, 12).padding(.vertical, 7)
                 }
+                if project != nil {
+                    Divider()
+                    LabelField(labels: $labels, draft: $labelDraft, known: Tickets.choices.labels(in: project), onPost: { send() })
+                }
                 if !projects.isEmpty {
                     Divider()
                     HStack(spacing: 6) {
@@ -489,7 +495,9 @@ struct NativeComposer: View {
 
     private func send(annotate: Bool = false) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !t.isEmpty { onSubmit(t, title.trimmingCharacters(in: .whitespacesAndNewlines), annotate, project) }
+        // A label still being typed counts: posting is the last chance to add it.
+        let all = labels + Labels.parse(labelDraft, known: Tickets.choices.labels(in: project))
+        if !t.isEmpty { onSubmit(t, title.trimmingCharacters(in: .whitespacesAndNewlines), all, annotate, project) }
     }
 
     private func complete(_ p: Tickets.Person) {

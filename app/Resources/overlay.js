@@ -11,11 +11,12 @@
 
   const PIN = 32;
   const TITLE_AFTER = 80; // a longer first line asks for a title (Comment.titleAfter)
+  const LABEL_COUNT = 20, LABEL_LENGTH = 50; // what Rome takes (Labels in Labels.swift)
   const AGENT = '#9747FF';
   const COLORS = ['#0D99FF', '#F24822', '#14AE5C', '#FF7A00', '#FF24BD', '#00B5CE', '#5B6BFF'];
 
   let me = '';
-  let projects = []; // [{key, name, people: [{handle, name, agent}]}] where comments can go; empty: no picker
+  let projects = []; // [{key, name, labels, people: [{handle, name, agent}]}] where comments can go; empty: no picker
   let project = null; // the pick for this page; null keeps comments on this Mac
   let why = ''; // why it's this project ("matches acme.com"); '' for the default
   let closeMentions = null; // set while an @ list is open
@@ -143,6 +144,16 @@ textarea::placeholder{color:#a3a3a3}
 .mention .name{font-size:13px;font-weight:500;white-space:nowrap}
 .thread .mentions{border-top:0;border-bottom:1px solid #f0f0f0}
 .proj{font:inherit;font-size:11px;color:#1e1e1e;border:1px solid #e3e3e3;border-radius:6px;padding:2px 4px;background:#fff;max-width:210px;min-width:0;cursor:pointer}
+.lbls{display:flex;flex-wrap:wrap;align-items:center;gap:4px;padding:6px 10px 6px 44px;border-top:1px solid #f0f0f0;font-size:11px}
+.lbl{display:flex;align-items:center;gap:3px;max-width:100%;min-width:0;padding:1px 3px 1px 7px;border-radius:10px;background:#e8f4ff;color:#1e1e1e}
+.lbl span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.lbl button{flex:none;width:14px;height:14px;border:0;border-radius:50%;background:transparent;color:#8a8a8a;cursor:pointer;padding:0;font-size:12px;line-height:14px}
+.lbl button:hover{background:#cfe8ff;color:#1e1e1e}
+.lbl-in{flex:1;min-width:80px;width:80px;border:0;outline:0;background:transparent;font:inherit;color:inherit;padding:2px 0;margin:0;box-shadow:none}
+.lbl-in::placeholder{color:#a3a3a3}
+.lbl-menu{border-top:1px solid #f0f0f0;padding:4px 0;max-height:140px;overflow-y:auto}
+.lbl-opt{padding:3px 10px 3px 44px;font-size:12px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.lbl-opt.on{background:#e8f4ff}
 .why{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#a8a8a8}
 .row .ib{width:26px;height:26px}
 .ib{width:28px;height:28px;border-radius:6px;border:0;background:transparent;color:#5c5c5c;display:flex;align-items:center;justify-content:center;cursor:pointer;padding:0}
@@ -532,6 +543,75 @@ textarea::placeholder{color:#a3a3a3}
     return { row, ta, menu, focus: () => setTimeout(() => ta.focus({ preventScroll: true }), 0) };
   }
 
+  // The labels of a new comment: Enter or a comma adds what's typed, in the spelling the project already uses (Rome's
+  // labels are exact strings), arrows with Enter or Tab pick from the list, Backspace removes the last one. Enter with
+  // nothing typed posts the comment. `known()` is asked each time, so the list can follow the project picker.
+  function labelField(known, post) {
+    let chosen = [], found = [], sel = -1; // sel: -1 until the arrows move, so Enter takes what's typed
+    const input = h('input', { class: 'lbl-in', type: 'text', placeholder: 'Add a label',
+      title: 'Labels in Triage, carried into the issue. Enter or a comma adds one' });
+    const box = h('div', { class: 'lbls' }, input);
+    const menu = h('div', { class: 'lbl-menu', hidden: true });
+    const close = () => { menu.hidden = true; found = []; sel = -1; if (closeMentions === close) closeMentions = null; scheduleLayout(); };
+    const paint = () => fill(menu, found.map((name, i) =>
+      h('div', { class: 'lbl-opt' + (i === sel ? ' on' : ''), text: name, onmousedown: (ev) => { ev.preventDefault(); add([name]); } })));
+    const update = () => {
+      const q = input.value.trim().toLowerCase(), open = known().filter((n) => !chosen.includes(n));
+      const starting = open.filter((n) => n.toLowerCase().startsWith(q));
+      found = starting.concat(open.filter((n) => !starting.includes(n) && n.toLowerCase().includes(q))).slice(0, 5);
+      sel = -1;
+      if (!found.length) { if (!menu.hidden) close(); return; }
+      paint();
+      if (menu.hidden) { menu.hidden = false; closeMentions = close; }
+      scheduleLayout();
+    };
+    const typed = () => input.value.split(',').map((s) => {
+      s = s.trim();
+      return known().find((n) => n.toLowerCase() === s.toLowerCase()) || s;
+    });
+    const paintChips = () => {
+      for (const el of [...box.children]) if (el !== input) el.remove(); // the field stays, and keeps the focus
+      input.before(...chosen.map((name) => h('div', { class: 'lbl', title: name }, h('span', { text: name }),
+        h('button', { type: 'button', title: 'Remove', text: '\u00d7', onclick: () => { chosen = chosen.filter((n) => n !== name); paintChips(); input.focus({ preventScroll: true }); } }))));
+      input.placeholder = chosen.length ? 'Add another' : 'Add a label';
+      input.hidden = chosen.length >= LABEL_COUNT;
+      scheduleLayout();
+    };
+    const clean = (names) => [...new Set(names.map((s) => s.trim().slice(0, LABEL_LENGTH).trim()).filter(Boolean))].slice(0, LABEL_COUNT);
+    const add = (names) => {
+      chosen = clean(chosen.concat(names));
+      input.value = '';
+      paintChips();
+      update();
+    };
+    input.addEventListener('focus', update);
+    input.addEventListener('blur', () => { if (!menu.hidden) close(); });
+    input.addEventListener('input', () => { if (input.value.includes(',')) add(typed()); else update(); });
+    input.addEventListener('keydown', (ev) => {
+      if (ev.isComposing) return;
+      if ((ev.key === 'ArrowDown' || ev.key === 'ArrowUp') && found.length) {
+        ev.preventDefault();
+        sel = ev.key === 'ArrowDown' ? (sel + 1) % found.length : (sel <= 0 ? found.length : sel) - 1;
+        paint();
+      } else if (ev.key === 'Tab' && found.length && (sel >= 0 || input.value.trim())) {
+        ev.preventDefault();
+        add([found[Math.max(sel, 0)]]);
+      } else if (ev.key === 'Enter') {
+        ev.preventDefault();
+        if (ev.metaKey) post(true);
+        else if (sel >= 0) add([found[sel]]);
+        else if (input.value.trim()) add(typed());
+        else post(false);
+      } else if (ev.key === 'Backspace' && !input.value && chosen.length) {
+        chosen = chosen.slice(0, -1);
+        paintChips();
+        update();
+      }
+    });
+    // A label still being typed counts: posting is the last chance to add it.
+    return { box, menu, values: () => clean(chosen.concat(typed())) };
+  }
+
   function openComposer(cx, cy, sx, sy) {
     const el = targetAt(cx, cy);
     const r = el.getBoundingClientRect();
@@ -593,10 +673,19 @@ textarea::placeholder{color:#a3a3a3}
         if (t) submitDraft(t, ed.ta, ev.metaKey); else ed.ta.focus({ preventScroll: true });
       });
     }
-    card = h('div', { class: 'card composer' }, ttl, ed.row, ed.menu, pick && h('div', { class: 'dest' }, h('span', { text: 'Send to' }), pick, reason));
+    let lf = null;
+    if (projects.length) {
+      const post = (annotate) => { const t = ed.ta.value.trim(); if (t) submitDraft(t, ed.ta, annotate); else ed.ta.focus({ preventScroll: true }); };
+      lf = labelField(() => { const p = projects.find((x) => x.key === pick.value); return p ? p.labels || [] : []; }, post);
+      const showLabels = () => { lf.box.hidden = !pick.value; scheduleLayout(); }; // labels only go along with a project
+      pick.addEventListener('change', showLabels);
+      showLabels();
+    }
+    card = h('div', { class: 'card composer' }, ttl, ed.row, ed.menu, lf && lf.box, lf && lf.menu, pick && h('div', { class: 'dest' }, h('span', { text: 'Send to' }), pick, reason));
     card._ta = ed.ta;
     card._pick = pick;
     card._title = ttl;
+    card._labels = lf;
     ui.append(card);
     placeDraft();
     ed.focus();
@@ -624,9 +713,10 @@ textarea::placeholder{color:#a3a3a3}
     const p = draftPoint();
     const chosen = card && card._pick ? card._pick.value || null : undefined; // undefined: no picker shown
     const title = card && card._title ? card._title.value.trim() : '';
+    const labels = card && card._labels ? card._labels.values() : [];
     if (chosen !== undefined && chosen !== project) { project = chosen; why = ''; }
     emit('comment.create', {
-      tempId, text, title, anchor: d.anchor, project: chosen,
+      tempId, text, title, labels, anchor: d.anchor, project: chosen,
       rect: { x: r.left, y: r.top, w: r.width, h: r.height },
       click: { x: p.x - scrollX, y: p.y - scrollY },
       screen: d.screen,
