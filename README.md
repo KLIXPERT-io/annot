@@ -90,6 +90,7 @@ Rome's changes arrive live over the WebSocket (`wss://…/ws`, subprotocol `rome
 | Esc, right-click or **Cancel** | leave comment mode (outside the browser Esc works even after ⌘-Tab) |
 | Enter / ⇧Enter | post / new line |
 | ⌘Enter or the pen button | post and draw on the screenshot |
+| ⌘S / Esc in the drawing window | save / close it (Esc only while nothing is drawn). Either way ANNOT goes back to the app you were in, and switching away before drawing anything closes it too |
 | Esc | cancel or close the thread |
 | ⌥⇧⌘4 | screenshot to the clipboard: drag an area or click a window (Esc, right-click or the shortcut again cancels). Configurable in Settings |
 | ⌘C or ↩ in the description | copy the screenshot with drawing and description, and go back |

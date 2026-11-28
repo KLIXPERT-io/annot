@@ -3,7 +3,7 @@ import SwiftUI
 
 /// Something drawn on a screenshot: an arrow, a box, a text label or a freehand line, each with an optional label.
 /// Points are image pixels from the top-left. Stored as `annotations` on the comment, so agents can read them too.
-struct Mark: Codable {
+struct Mark: Codable, Equatable {
     enum Kind: String, Codable, CaseIterable {
         case arrow, rect, text, pen
 
@@ -146,6 +146,10 @@ final class Annotator: NSObject, NSWindowDelegate {
     private static var open: [String: Annotator] = [:]
     private let id: String
     private let window: NSWindow
+    /// The app it was opened from (the browser, after "Post & draw"): Save and Cancel go back there.
+    private let previous: NSRunningApplication?
+    private var unsaved = false
+    private var deactivation: Any?
 
     /// "Post & draw" from a composer: open the fresh screenshot, or say why there is none.
     static func showAfterCapture(_ id: String) {
@@ -160,14 +164,16 @@ final class Annotator: NSObject, NSWindowDelegate {
         if let a = open[comment.id] { NSApp.activate(); a.window.makeKeyAndOrderFront(nil); return }
         guard let path = comment.screenshot, let image = NSImage(contentsOfFile: path),
               let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
-        let a = Annotator(comment, image: image, pixels: CGSize(width: cg.width, height: cg.height))
+        let previous = NSWorkspace.shared.frontmostApplication.flatMap { $0 == .current ? nil : $0 }
+        let a = Annotator(comment, image: image, pixels: CGSize(width: cg.width, height: cg.height), previous: previous)
         open[comment.id] = a
         NSApp.activate()
         a.window.makeKeyAndOrderFront(nil)
     }
 
-    private init(_ comment: Comment, image: NSImage, pixels: CGSize) {
+    private init(_ comment: Comment, image: NSImage, pixels: CGSize, previous: NSRunningApplication?) {
         id = comment.id
+        self.previous = previous
         let screen = NSScreen.main ?? NSScreen.screens[0]
         let pts = CGSize(width: pixels.width / screen.backingScaleFactor, height: pixels.height / screen.backingScaleFactor)
         let size = CGSize(width: min(screen.visibleFrame.width * 0.9, max(760, pts.width + 40)),
@@ -186,13 +192,28 @@ final class Annotator: NSObject, NSWindowDelegate {
                 CommentStore.shared.setAnnotations(Mark.encode(marks), png: png, for: id)
                 Thumbs.forget(CommentStore.annotatedURL(id).path)
                 Tickets.changed(id)
-                self?.window.close()
+                self?.finish()
             },
-            onCancel: { [weak self] in self?.window.close() }))
+            onCancel: { [weak self] in self?.finish() },
+            onChange: { [weak self] in self?.unsaved = true }))
         window.center()
+        // Gone back to the page without drawing: nothing to keep, so don't wait behind it. A drawing stays open.
+        deactivation = NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: nil,
+                                                              queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { if let self, !self.unsaved { self.window.close() } }
+        }
     }
 
-    func windowWillClose(_ notification: Notification) { Self.open[id] = nil }
+    private func finish() {
+        window.close()
+        previous?.activate()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        if let deactivation { NotificationCenter.default.removeObserver(deactivation) }
+        deactivation = nil
+        Self.open[id] = nil
+    }
 }
 
 struct AnnotatorView: View {
@@ -212,7 +233,9 @@ struct AnnotatorView: View {
     var action = Action.save
     let onSave: ([Mark], String) -> Void // marks, caption
     let onCancel: () -> Void
+    var onChange: (() -> Void)? = nil // the first change to the marks or the caption
 
+    @State private var changed = false
     @State private var tool = Mark.Kind.arrow
     @State private var color = Mark.palette[0]
     @State private var drawing: Mark?
@@ -258,6 +281,8 @@ struct AnnotatorView: View {
         }
         .frame(minWidth: 640, minHeight: 420)
         .onChange(of: color) { _, c in if let i = editing, marks.indices.contains(i) { marks[i].color = c } }
+        .onChange(of: marks) { if !changed { changed = true; onChange?() } }
+        .onChange(of: caption) { if !changed { changed = true; onChange?() } }
     }
 
     private var toolbar: some View {
@@ -294,6 +319,8 @@ struct AnnotatorView: View {
             Spacer()
             Text(tool.hint).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
             Button("Cancel", action: onCancel)
+                .keyboardShortcut(editing == nil && !changed ? .cancelAction : nil) // Esc, unless it would throw a drawing away
+                .help(changed ? "Cancel" : "Cancel  Esc")
             Button(action.title, action: done)
                 .keyboardShortcut(action.key)
                 .buttonStyle(.borderedProminent)
