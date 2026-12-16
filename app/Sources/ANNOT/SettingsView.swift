@@ -83,7 +83,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         tabs.add(PermissionsSettings(), "Permissions", "lock.shield")
         w.contentViewController = tabs
         w.delegate = self
-        Tickets.shared.$rejected.sink { [weak self] in
+        Tickets.shared.$connections.map { $0.contains(where: \.rejected) }.removeDuplicates().sink { [weak self] in
             self?.tabs.setSymbol($0 ? "person.crop.circle.badge.exclamationmark" : "person.crop.circle", of: .account)
         }.store(in: &bag)
     }
@@ -94,7 +94,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     func show(_ tab: Tab? = nil) {
         let first = !Settings.shared.onboarded
         let saved = Tab(rawValue: UserDefaults.standard.integer(forKey: "settingsTab")) ?? .general
-        let pick = tab ?? (!first ? saved : !Tickets.shared.hasToken ? .account : !Permissions.accessibility ? .permissions : .general)
+        let pick = tab ?? (!first ? saved : Tickets.shared.connections.isEmpty ? .account : !Permissions.accessibility ? .permissions : .general)
         tabs.selectedTabViewItemIndex = pick.rawValue
         if window?.isVisible != true {
             tabs.fit()
@@ -197,7 +197,7 @@ private struct GeneralSettings: View {
                 }
             }
             Section {
-                if let account = tickets.account {
+                if let account = tickets.primary?.account {
                     LabeledContent("Name", value: account.name)
                 } else {
                     TextField("Name", text: $settings.author)
@@ -205,8 +205,8 @@ private struct GeneralSettings: View {
             } header: {
                 Text("You")
             } footer: {
-                Text(markdown: tickets.account == nil ? "Shown on your comments and replies."
-                     : "From your Rome account, so comments look the same here and in Rome. [Change it in Rome](\(Rome.web("/settings/profile")))")
+                Text(markdown: tickets.primary.map { "From your Rome account, so comments look the same here and in Rome. [Change it in Rome](\($0.web("/settings/profile")))" }
+                     ?? "Shown on your comments and replies.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("Comment mode") {

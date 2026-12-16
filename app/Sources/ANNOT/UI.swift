@@ -102,3 +102,23 @@ enum HUD {
         }
     }
 }
+
+/// Menu items for the projects, under their server's name when there are several.
+struct ProjectMenuItems: View {
+    let projects: [Tickets.Project]
+    let action: (Tickets.Project) -> Void
+
+    var body: some View {
+        ForEach(ProjectGroup.of(projects)) { g in
+            if let host = g.host {
+                Section(host) { items(g.projects) }
+            } else {
+                items(g.projects)
+            }
+        }
+    }
+
+    private func items(_ projects: [Tickets.Project]) -> some View {
+        ForEach(projects) { p in Button("\(p.name) (\(p.key))") { action(p) } }
+    }
+}

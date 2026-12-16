@@ -5,7 +5,7 @@ import SwiftUI
 struct InboxView: View {
     enum Filter: String, CaseIterable { case open = "Open", resolved = "Resolved", all = "All" }
 
-    /// "" all projects, "-" comments kept on this Mac, else a project key.
+    /// "" all projects, "-" comments kept on this Mac, else a `ProjectRef`.
     private static let allProjects = "", localOnly = "-"
 
     @ObservedObject private var store = CommentStore.shared
@@ -22,7 +22,7 @@ struct InboxView: View {
             switch projectFilter {
             case Self.allProjects: break
             case Self.localOnly: if c.ticket != nil { return false }
-            default: if c.ticket?.project != projectFilter { return false }
+            default: if c.ticket?.ref != projectFilter { return false }
             }
             guard !query.isEmpty else { return true }
             return [c.title, c.text, c.details, c.author, c.place].contains { $0.localizedCaseInsensitiveContains(query) }
@@ -30,13 +30,16 @@ struct InboxView: View {
         }
     }
 
-    /// Projects to filter by: the connected ones, plus any that comments were sent to.
+    /// Projects to filter by: the connected ones, plus any that comments were sent to. With several servers, each
+    /// says which it's on.
     private var projectKeys: [(key: String, name: String)] {
-        var out = tickets.projects.map { ($0.key, "\($0.name) (\($0.key))") }
-        for key in Set(store.all.compactMap { $0.ticket?.project }).sorted() where !out.contains(where: { $0.0 == key }) {
-            out.append((key, key))
+        var out = tickets.projects.map { (ref: $0.id, name: "\($0.name) (\($0.key))", server: $0.server) }
+        for ref in Set(store.all.compactMap { $0.ticket?.ref }).sorted() where !out.contains(where: { $0.ref == ref }) {
+            let p = ProjectRef.split(ref)
+            out.append((ref, p?.key ?? ref, p?.server ?? ""))
         }
-        return out.map { (key: $0.0, name: $0.1) }
+        let several = Set(out.map(\.server)).count > 1
+        return out.map { (key: $0.ref, name: several ? "\($0.name) · \(Rome.host($0.server))" : $0.name) }
     }
 
     private var selected: [Comment] { store.all.filter { selection.contains($0.id) } }
@@ -130,7 +133,7 @@ struct InboxView: View {
             .pickerStyle(.inline)
             .labelsHidden()
         } label: {
-            Label(projectFilter == Self.allProjects ? "All" : projectFilter == Self.localOnly ? "Mac" : projectFilter,
+            Label(projectFilter == Self.allProjects ? "All" : projectFilter == Self.localOnly ? "Mac" : ProjectRef.split(projectFilter)?.key ?? projectFilter,
                   systemImage: "line.3.horizontal.decrease")
         }
         .menuStyle(.borderlessButton)
@@ -321,7 +324,7 @@ private struct CommentDetail: View {
                     .onSubmit { mention.people.isEmpty ? send() : (reply = Mentions.complete(reply, with: mention.people[mention.selected])) }
                     .mentionKeys($mention, text: reply) { reply = Mentions.complete(reply, with: $0) }
                     .onChange(of: reply) {
-                        mention.update(reply, from: Tickets.choices.people(in: comment.ticket?.project ?? Settings.ticketsProjectKey))
+                        mention.update(reply, from: Tickets.choices.people(in: comment.ticket?.ref ?? Settings.ticketsProjectRef))
                     }
                 Button(action: send) {
                     Image(systemName: "arrow.up")
@@ -404,16 +407,14 @@ private struct TicketBadge: View {
             }
             .font(.system(size: 11, weight: .medium))
             .foregroundStyle(.secondary)
-            .help(t.issueKey != nil ? "Triaged into \(t.issueKey!)" : "In the Triage queue of \(t.project)")
-        } else if tickets.account != nil {
+            .help((t.issueKey != nil ? "Triaged into \(t.issueKey!)" : "In the Triage queue of \(t.project)") + " on \(Rome.host(t.server))")
+        } else if tickets.isConnected {
             HStack(spacing: 4) {
                 if let e = comment.ticket?.error {
                     Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange).help(e)
                 }
                 Menu(comment.ticket?.error != nil ? "Not sent" : "Send to Triage…") {
-                    ForEach(tickets.projects) { p in
-                        Button("\(p.name) (\(p.key))") { Task { await tickets.sync(comment.id, to: p.key) } }
-                    }
+                    ProjectMenuItems(projects: tickets.projects) { p in Task { await tickets.sync(comment.id, to: p.id) } }
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
@@ -452,7 +453,7 @@ private struct DetailsBox: View {
                     }
                     .mentionKeys($mention, text: draft) { draft = Mentions.complete(draft, with: $0) }
                     .onChange(of: draft) {
-                        mention.update(draft, from: Tickets.choices.people(in: comment.ticket?.project ?? Settings.ticketsProjectKey))
+                        mention.update(draft, from: Tickets.choices.people(in: comment.ticket?.ref ?? Settings.ticketsProjectRef))
                     }
                     .onKeyPress(.escape) { mention.people.isEmpty ? { editing = false; return .handled }() : .ignored }
                 if !mention.people.isEmpty {

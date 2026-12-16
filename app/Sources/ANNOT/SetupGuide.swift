@@ -253,7 +253,7 @@ struct SetupView: View {
             if model.step != .welcome { Button("Back") { go(by: -1) } }
             Spacer()
             if model.step == .done {
-                if tickets.account == nil { Button("Connect to Rome…", action: connectRome) }
+                if !tickets.isConnected { Button("Connect to Rome…", action: connectRome) }
                 Button("Start Commenting", action: close).keyboardShortcut(.defaultAction)
             } else {
                 switch model.status(model.step) {

@@ -16,8 +16,8 @@
   const COLORS = ['#0D99FF', '#F24822', '#14AE5C', '#FF7A00', '#FF24BD', '#00B5CE', '#5B6BFF'];
 
   let me = '';
-  let projects = []; // [{key, name, labels, people: [{handle, name, agent}]}] where comments can go; empty: no picker
-  let project = null; // the pick for this page; null keeps comments on this Mac
+  let projects = []; // [{id, key, name, server, labels, people: [{handle, name, agent}]}] where comments can go; empty: no picker
+  let project = null; // the pick for this page (a project's id: keys are unique only per server); null keeps comments on this Mac
   let why = ''; // why it's this project ("matches acme.com"); '' for the default
   let closeMentions = null; // set while an @ list is open
   let queue = [];
@@ -429,7 +429,7 @@ textarea::placeholder{color:#a3a3a3}
 
   function startCapture(opts) {
     if (opts && opts.author) me = opts.author;
-    if (opts) { projects = opts.projects || []; project = opts.project || null; why = opts.why || ''; }
+    if (opts) { projects = opts.projects || []; project = opts.project_id || null; why = opts.why || ''; }
     if (mode === 'capture' || mode === 'compose') { endCapture(true); return 'stopped'; } // hotkey toggles
     closeThread();
     hidePreview();
@@ -643,7 +643,7 @@ textarea::placeholder{color:#a3a3a3}
     pins.append(draft.pin);
     let pick = null;
     const ed = editor('Add a comment', submitDraft, () => {
-      const p = projects.find((x) => x.key === (pick ? pick.value : project));
+      const p = projects.find((x) => x.id === (pick ? pick.value : project));
       return p ? p.people || [] : allPeople();
     });
     const draw = h('button', { class: 'ib', type: 'button', title: 'Post and draw on the screenshot  ⌘⏎' }, icon('pen', 15));
@@ -651,9 +651,13 @@ textarea::placeholder{color:#a3a3a3}
     ed.row.insertBefore(draw, ed.row.lastChild);
     let reason = null;
     if (projects.length) { // where it goes: the project for this site, else the last pick here; a pick is remembered
+      const option = (p) => h('option', { value: p.id, text: p.name + ' (' + p.key + ')' });
+      const servers = [...new Set(projects.map((p) => p.server || ''))]; // a host each when there are several
       pick = h('select', { class: 'proj', title: 'Where this comment goes' },
         h('option', { value: '', text: 'Keep on this Mac' }),
-        projects.map((p) => h('option', { value: p.key, text: p.name + ' (' + p.key + ')' })));
+        servers.length > 1
+          ? servers.map((s) => h('optgroup', { label: s }, projects.filter((p) => (p.server || '') === s).map(option)))
+          : projects.map(option));
       pick.value = project || '';
       reason = h('span', { class: 'why', text: why });
       pick.addEventListener('change', () => { reason.hidden = true; ed.ta.focus({ preventScroll: true }); });
@@ -676,7 +680,7 @@ textarea::placeholder{color:#a3a3a3}
     let lf = null;
     if (projects.length) {
       const post = (annotate) => { const t = ed.ta.value.trim(); if (t) submitDraft(t, ed.ta, annotate); else ed.ta.focus({ preventScroll: true }); };
-      lf = labelField(() => { const p = projects.find((x) => x.key === pick.value); return p ? p.labels || [] : []; }, post);
+      lf = labelField(() => { const p = projects.find((x) => x.id === pick.value); return p ? p.labels || [] : []; }, post);
       const showLabels = () => { lf.box.hidden = !pick.value; scheduleLayout(); }; // labels only go along with a project
       pick.addEventListener('change', showLabels);
       showLabels();

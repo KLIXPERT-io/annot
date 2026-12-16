@@ -192,17 +192,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard menu == statusItem.menu else { return }
         let projects = Tickets.choices.all, current = Settings.shared.ticketsProject
         projectItem.isHidden = projects.isEmpty
-        connectItem.isHidden = Tickets.shared.account != nil
+        connectItem.isHidden = Tickets.shared.isConnected && !Tickets.shared.rejected
         connectItem.title = Tickets.shared.rejected ? "Reconnect to Rome…" : "Connect to Rome…"
-        projectItem.title = "Default Project: " + (projects.first { $0.key == current }?.key ?? "This Mac only")
-        projectItem.submenu?.removeAllItems()
-        for (title, key) in [("Keep on This Mac", nil)] + projects.map({ ("\($0.name) (\($0.key))", Optional($0.key)) }) {
+        projectItem.title = "Default Project: " + (projects.first { $0.id == current }?.key ?? "This Mac only")
+        let submenu = projectItem.submenu
+        submenu?.removeAllItems()
+        func choice(_ title: String, _ ref: String?) {
             let i = NSMenuItem(title: title, action: #selector(chooseProject(_:)), keyEquivalent: "")
             i.target = self
-            i.representedObject = key
-            i.state = key == current ? .on : .off
-            projectItem.submenu?.addItem(i)
-            if key == nil, !projects.isEmpty { projectItem.submenu?.addItem(.separator()) }
+            i.representedObject = ref
+            i.state = ref == current ? .on : .off
+            submenu?.addItem(i)
+        }
+        choice("Keep on This Mac", nil)
+        for g in ProjectGroup.of(projects) { // under each server's name when there are several
+            submenu?.addItem(.separator())
+            if let host = g.host { submenu?.addItem(.sectionHeader(title: host)) }
+            for p in g.projects { choice("\(p.name) (\(p.key))", p.id) }
         }
 
         let open = CommentStore.shared.all.filter(\.isOpen).count

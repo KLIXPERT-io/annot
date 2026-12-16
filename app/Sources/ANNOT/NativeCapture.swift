@@ -273,7 +273,7 @@ final class NativeCapture {
         if !t.url.isEmpty { anchor["url"] = t.url }
         let comment = CommentStore.shared.create(text: text, title: title, labels: labels, anchor: anchor)
         if !Tickets.choices.all.isEmpty { Settings.chooseProject(project, at: ProjectChoices.place(url: t.url, bundleID: t.bundleID)) }
-        HUD.show(project.map { "Comment saved · \($0) Triage" } ?? "Comment saved")
+        HUD.show(project.flatMap(ProjectRef.split).map { "Comment saved · \($0.key) Triage" } ?? "Comment saved")
         Task.detached {
             if let png = await Screenshot.region(around: t.frame, click: click) {
                 CommentStore.shared.attachScreenshot(png, to: comment.id)
@@ -386,7 +386,7 @@ struct NativeComposer: View {
     let author: String
     let context: String
     let projects: [Tickets.Project] // empty: not connected, no picker
-    @State var project: String? // nil keeps the comment on this Mac
+    @State var project: String? // a `ProjectRef`; nil keeps the comment on this Mac
     @State var why: String? // why it's this project ("last used in this app"); nil for the default or once changed
     let onSubmit: (String, String, [String], Bool, String?) -> Void // text, title, labels, draw on the screenshot, project
     @State private var text = ""
@@ -469,9 +469,9 @@ struct NativeComposer: View {
                         Menu {
                             Button("Keep on this Mac") { project = nil; why = nil }
                             Divider()
-                            ForEach(projects) { p in Button("\(p.name) (\(p.key))") { project = p.key; why = nil } }
+                            ProjectMenuItems(projects: projects) { project = $0.id; why = nil }
                         } label: {
-                            Text(projects.first { $0.key == project }.map { "\($0.name) (\($0.key))" } ?? "Keep on this Mac")
+                            Text(projects.first { $0.id == project }.map { "\($0.name) (\($0.key))" } ?? "Keep on this Mac")
                         }
                         .menuStyle(.borderlessButton)
                         .fixedSize()

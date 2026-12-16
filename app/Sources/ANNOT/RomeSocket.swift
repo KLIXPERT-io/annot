@@ -1,9 +1,9 @@
 import AppKit
 import Foundation
 
-/// Rome's live event stream: wss://host/ws with subprotocol rome.v1, one topic per project that has sent comments.
-/// Events only say what changed; Tickets re-reads it over REST. After a reconnect the stream resumes from the
-/// last seq; when that's not possible (new epoch, resync) `onResync` asks for everything to be re-read.
+/// One Rome server's live event stream: wss://host/ws with subprotocol rome.v1, one topic per project that has sent
+/// comments. Events only say what changed; Tickets re-reads it over REST. After a reconnect the stream resumes from
+/// the last seq; when that's not possible (new epoch, resync) `onResync` asks for everything to be re-read.
 @MainActor
 final class RomeSocket {
     var onEvent: (([String: Any]) -> Void)?
@@ -11,17 +11,30 @@ final class RomeSocket {
     var onLive: ((Bool) -> Void)?
     var onAuthFailed: (() -> Void)?
 
-    private static let d = UserDefaults.standard
-    private var seq: Int? {
-        get { Self.d.object(forKey: "romeSeq") as? Int }
-        set { Self.d.set(newValue, forKey: "romeSeq") }
-    }
-    private var epoch: String? {
-        get { Self.d.string(forKey: "romeEpoch") }
-        set { Self.d.set(newValue, forKey: "romeEpoch") }
+    let server: String
+    init(server: String) { self.server = server }
+
+    deinit {
+        if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
     }
 
-    private var server = ""
+    // Where the stream is, per server.
+    private static let d = UserDefaults.standard
+    private var seq: Int? {
+        get { (Self.d.dictionary(forKey: "romeSeqs") as? [String: Int])?[server] }
+        set { Self.remember(newValue, for: server, in: "romeSeqs") }
+    }
+    private var epoch: String? {
+        get { (Self.d.dictionary(forKey: "romeEpochs") as? [String: String])?[server] }
+        set { Self.remember(newValue, for: server, in: "romeEpochs") }
+    }
+
+    private static func remember(_ value: Any?, for server: String, in key: String) {
+        var all = d.dictionary(forKey: key) ?? [:]
+        all[server] = value
+        d.set(all, forKey: key)
+    }
+
     private var token: String?
     private var topics: Set<String> = []
     private var subscribed: Set<String> = []
@@ -34,9 +47,8 @@ final class RomeSocket {
     private var wakeObserver: Any?
 
     /// Connects, reconnects or changes topics as needed; no token or no topics disconnects.
-    func configure(server: String, token: String?, topics: Set<String>) {
-        let reconnect = server != self.server || token != self.token || task == nil
-        self.server = server
+    func configure(token: String?, topics: Set<String>) {
+        let reconnect = token != self.token || task == nil
         self.token = token
         self.topics = topics
         guard token != nil, !topics.isEmpty else { stop(); return }

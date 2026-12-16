@@ -131,8 +131,9 @@ final class BrowserBridge: @unchecked Sendable {
         let comment = CommentStore.shared.create(text: text, title: e["title"] as? String ?? "", labels: e["labels"] as? [String] ?? [],
                                                   anchor: anchor, tempId: e["tempId"] as? String)
         // The comment box's pick (null: keep local); no picker shown means the default.
-        let project = e.keys.contains("project") ? e["project"] as? String : Settings.ticketsProjectKey
-        if e.keys.contains("project") { Settings.chooseProject(project, at: ProjectChoices.place(url: anchor["url"] as? String)) }
+        let place = ProjectChoices.place(url: anchor["url"] as? String)
+        let project = e.keys.contains("project") ? Tickets.choices.resolve(e["project"] as? String, at: place) : Settings.ticketsProjectRef
+        if e.keys.contains("project") { Settings.chooseProject(project, at: place) }
         // Viewport origin on screen = mouse position on screen − position in the viewport (from the click).
         guard let screen = e["screen"] as? [String: Any], let client = e["client"] as? [String: Any] else {
             Tickets.autoSend(comment.id, to: project)

@@ -25,42 +25,42 @@ final class Settings: ObservableObject {
         didSet { Self.d.set(try? JSONEncoder().encode(snipHotKey), forKey: "snipHotKey") }
     }
     @Published var doubleTapOption: Bool { didSet { Self.d.set(doubleTapOption, forKey: "doubleTapOption") } }
-    /// The Rome server, e.g. https://rome.example.com; "" until connected. Read it as `Rome.server`.
-    @Published var romeServer: String { didSet { Self.d.set(romeServer, forKey: "romeServer") } }
-    /// Project key new comments are sent to; nil keeps them on this Mac. The token is in the Keychain.
+    /// The project new comments go to where nothing else decides, as a `ProjectRef` (it can be on any connected
+    /// server); nil keeps them on this Mac. The servers are `Rome.servers`, their tokens in the Keychain.
     @Published var ticketsProject: String? { didSet { Self.d.set(ticketsProject, forKey: "ticketsProject") } }
 
     /// How to start comment mode, for hints.
     var triggerLabel: String { doubleTapOption ? "⌥⌥ (double-tap Option)" : hotKey.label }
 
     private init() {
+        Rome.migrate() // before reading the default project
         Self.d.register(defaults: ["author": NSUserName(), "doubleTapOption": true])
         author = Self.d.string(forKey: "author") ?? NSUserName()
         onboarded = Self.d.bool(forKey: "onboarded")
         doubleTapOption = Self.d.bool(forKey: "doubleTapOption")
-        romeServer = Self.d.string(forKey: "romeServer") ?? ""
         ticketsProject = Self.d.string(forKey: "ticketsProject")
         hotKey = Self.d.data(forKey: "hotKey").flatMap { try? JSONDecoder().decode(HotKeyCombo.self, from: $0) } ?? .default
         snipHotKey = Self.d.data(forKey: "snipHotKey").flatMap { try? JSONDecoder().decode(HotKeyCombo.self, from: $0) } ?? .snip
     }
 
-    /// The project new comments go to, from any thread.
-    static var ticketsProjectKey: String? { d.string(forKey: "ticketsProject") }
+    /// The default project (a `ProjectRef`), from any thread.
+    static var ticketsProjectRef: String? { d.string(forKey: "ticketsProject") }
 
-    /// The project last picked at a site or app (see `ProjectChoices.place`); "" kept it on this Mac. From any thread.
+    /// The project (a `ProjectRef`) last picked at a site or app (see `ProjectChoices.place`); "" kept it on this Mac.
+    /// From any thread.
     static func lastPick(at place: String) -> String? { (d.dictionary(forKey: "projectPicks") as? [String: String])?[place] }
 
     /// A pick in a comment box: remembered for its site or app, and the default for places without one yet.
     /// Not where a project's domains decide: a different pick there is a one-off. From any thread.
-    static func chooseProject(_ key: String?, at place: String?) {
+    static func chooseProject(_ project: String?, at place: String?) {
         if let place, Tickets.choices.match(place) != nil { return }
         DispatchQueue.main.async {
             if let place {
                 var picks = d.dictionary(forKey: "projectPicks") as? [String: String] ?? [:]
-                picks[place] = key ?? ""
+                picks[place] = project ?? ""
                 d.set(picks, forKey: "projectPicks")
             }
-            if shared.ticketsProject != key { shared.ticketsProject = key }
+            if shared.ticketsProject != project { shared.ticketsProject = project }
         }
     }
 

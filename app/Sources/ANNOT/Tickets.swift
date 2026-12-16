@@ -4,6 +4,7 @@ import Security
 
 /// Where a comment went in Rome: a note in the project's Triage queue, later an issue.
 struct TicketLink {
+    var server: String // the Rome server the project is on, as `Rome.normalize` writes it
     var project: String // project key, e.g. FLO
     var noteID: String?
     var state: String? // new | converted | dismissed
@@ -25,8 +26,11 @@ struct TicketLink {
     /// The note became its own issue, so resolving the comment closes it.
     var ownsIssue: Bool { issueKey != nil && noteCommentID == nil }
 
+    /// The project as pickers and filters name it (see `ProjectRef`).
+    var ref: String { ProjectRef.make(project, server) }
+
     var dict: [String: Any] {
-        var d: [String: Any] = ["project": project, "files": files]
+        var d: [String: Any] = ["server": server, "project": project, "files": files]
         d["note_id"] = noteID
         d["state"] = state
         d["issue_key"] = issueKey
@@ -42,11 +46,15 @@ struct TicketLink {
         return d
     }
 
-    init(project: String) { self.project = project }
+    init(project: String, server: String) {
+        self.project = project
+        self.server = server
+    }
 
     init?(dict d: [String: Any]?) {
         guard let d, let project = d["project"] as? String else { return nil }
         self.project = project
+        server = d["server"] as? String ?? Rome.legacyServer // linked while ANNOT knew only one server
         noteID = d["note_id"] as? String
         state = d["state"] as? String
         issueKey = d["issue_key"] as? String
@@ -73,39 +81,91 @@ struct TicketLink {
     }
 }
 
-/// The API token, per user, in the login Keychain.
-enum Keychain {
-    private static let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-                                               kSecAttrService as String: "io.klixpert.annot.rome",
-                                               kSecAttrAccount as String: "api-token"]
+/// A project on one server as one string, "FLO@https://rome.example.com": keys are unique only per server.
+/// The pickers, the default project and the picks per site keep these.
+enum ProjectRef {
+    static func make(_ key: String, _ server: String) -> String { key + "@" + server }
 
-    static var token: String? {
-        var q = query
+    static func split(_ ref: String) -> (key: String, server: String)? {
+        guard let at = ref.firstIndex(of: "@") else { return nil }
+        return (String(ref[..<at]), String(ref[ref.index(after: at)...]))
+    }
+}
+
+/// The API tokens, one per server, in the login Keychain.
+enum Keychain {
+    /// The one token's item up to 0.6; `Rome.migrate` moves it to its server's.
+    fileprivate static let legacyAccount = "api-token"
+
+    private static func query(_ account: String) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "io.klixpert.annot.rome", kSecAttrAccount as String: account]
+    }
+
+    static func token(for server: String) -> String? {
+        var q = query(server)
         q[kSecReturnData as String] = true
         var out: AnyObject?
         guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let data = out as? Data else { return nil }
         return String(data: data, encoding: .utf8)
     }
 
-    static func setToken(_ token: String?) {
-        SecItemDelete(query as CFDictionary)
+    static func setToken(_ token: String?, for server: String) {
+        SecItemDelete(query(server) as CFDictionary)
         guard let token else { return }
-        var q = query
+        var q = query(server)
         q[kSecValueData as String] = Data(token.utf8)
         SecItemAdd(q as CFDictionary, nil)
     }
 }
 
-/// The Rome server the user entered in Settings › Account; "" until then.
+/// The Rome servers the user connected in Settings › Account.
 enum Rome {
-    static var server: String { normalize(UserDefaults.standard.string(forKey: "romeServer") ?? "") }
-    static var isConfigured: Bool { isValid(server) }
+    private static let d = UserDefaults.standard
 
-    /// "rome.example.com/" → "https://rome.example.com".
+    /// In the order they were added. Each one's token is in the Keychain.
+    static var servers: [String] {
+        get { d.stringArray(forKey: "romeServers") ?? [] }
+        set { d.set(newValue, forKey: "romeServers") }
+    }
+
+    /// ANNOT's one server up to 0.6: comments linked back then don't name theirs.
+    static var legacyServer: String { normalize(d.string(forKey: "romeServer") ?? "") }
+
+    /// Up to 0.6 ANNOT knew one server: "romeServer", one Keychain item, and a bare project key wherever it kept a
+    /// project. Once, before any of those are read: the token moves to its server's item, and the keys get the server.
+    static func migrate() {
+        guard d.object(forKey: "romeServers") == nil else { return }
+        let legacy = legacyServer, known = isValid(legacy)
+        var servers: [String] = []
+        if let token = Keychain.token(for: Keychain.legacyAccount) {
+            if known {
+                Keychain.setToken(token, for: legacy)
+                servers = [legacy]
+            }
+            Keychain.setToken(nil, for: Keychain.legacyAccount)
+        }
+        if known {
+            func ref(_ key: String) -> String { key.isEmpty || key.contains("@") ? key : ProjectRef.make(key, legacy) }
+            if let p = d.string(forKey: "ticketsProject") { d.set(ref(p), forKey: "ticketsProject") }
+            if let picks = d.dictionary(forKey: "projectPicks") as? [String: String] { d.set(picks.mapValues(ref), forKey: "projectPicks") }
+            if let f = d.string(forKey: "inboxProject"), f != "-" { d.set(ref(f), forKey: "inboxProject") }
+            if let closed = d.dictionary(forKey: "romeClosed") { d.set([legacy: closed], forKey: "romeClosedByServer") }
+            if let seq = d.object(forKey: "romeSeq") as? Int { d.set([legacy: seq], forKey: "romeSeqs") }
+            if let epoch = d.string(forKey: "romeEpoch") { d.set([legacy: epoch], forKey: "romeEpochs") }
+        } else {
+            for k in ["ticketsProject", "projectPicks", "inboxProject"] { d.removeObject(forKey: k) }
+        }
+        for k in ["romeClosed", "romeSeq", "romeEpoch"] { d.removeObject(forKey: k) }
+        self.servers = servers
+    }
+
+    /// "rome.example.com/" or "https://rome.example.com/api/v1" → "https://rome.example.com".
     static func normalize(_ input: String) -> String {
         var s = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !s.isEmpty else { return "" }
         if !s.contains("://") { s = "https://" + s }
+        while s.hasSuffix("/") { s.removeLast() }
+        if s.hasSuffix("/api/v1") { s.removeLast(7) }
         while s.hasSuffix("/") { s.removeLast() }
         return s
     }
@@ -115,10 +175,14 @@ enum Rome {
         return u.scheme == "https" || u.scheme == "http"
     }
 
-    static var host: String { URL(string: server)?.host ?? server }
+    /// "https://rome.example.com" → "rome.example.com", with the port if it has one.
+    static func host(_ server: String) -> String {
+        guard let c = URLComponents(string: server), let h = c.host else { return server }
+        return c.port.map { "\(h):\($0)" } ?? h
+    }
 
-    /// A page of Rome's web app: "/settings/tokens", "/p/KLX/triage".
-    static func web(_ path: String) -> URL { URL(string: server + path)! }
+    /// A page of a server's web app: "/settings/tokens", "/p/KLX/triage".
+    static func web(_ server: String, _ path: String) -> URL { URL(string: server + path)! }
 
     /// The 8 characters after rome_pat_ / rome_sat_ that GET /me/tokens lists as `prefix`.
     static func prefix(of token: String) -> String? {
@@ -219,22 +283,25 @@ struct RomeClient {
     }
 }
 
-/// Keeps comments and Rome in sync. Each comment becomes an annotation note in the chosen project's Triage queue,
-/// with its screenshots. From then on, both ways: replies ⇄ the note's comments (while in Triage) or the issue's
-/// comments (once triaged), Resolve/Reopen ⇄ dismiss/restore or Done/To Do. Rome's changes arrive over the WebSocket.
-/// Comments stay local when no project is chosen.
+/// Keeps comments and Rome in sync, on every server the user connected. Each comment becomes an annotation note in the
+/// chosen project's Triage queue, with its screenshots. From then on, both ways: replies ⇄ the note's comments (while in
+/// Triage) or the issue's comments (once triaged), Resolve/Reopen ⇄ dismiss/restore or Done/To Do. Rome's changes
+/// arrive over each server's WebSocket. Comments stay local when no project is chosen.
 @MainActor
 final class Tickets: ObservableObject {
     static let shared = Tickets()
 
     struct Project: Identifiable, Hashable {
+        let server: String
         let key: String
         let name: String
         let role: String? // yours in the project: "Admin", "Member"…
         var domains: [String] = [] // the sites it's about, set in Rome: "acme.com", "*.acme.com"
         var people: [Person] = [] // who can be @mentioned: everyone who can browse the project
         var labels: [String] = [] // what the comment boxes suggest
-        var id: String { key }
+        /// Keys are unique only per server (see `ProjectRef`).
+        var id: String { ProjectRef.make(key, server) }
+        var host: String { Rome.host(server) }
     }
 
     /// Who the token belongs to (GET /me).
@@ -264,151 +331,202 @@ final class Tickets: ObservableObject {
         var id: String { handle }
     }
 
-    @Published private(set) var account: Account?
-    @Published private(set) var tokenInfo: TokenInfo?
-    @Published private(set) var projects: [Project] = [] { didSet { Self.choices.set(projects) } }
-    @Published private(set) var error: String?
-    @Published private(set) var busy = false
-    @Published private(set) var live = false // WebSocket connected
-    @Published private(set) var rejected = false // Rome answered 401 for the saved token: it needs a new one
+    /// One Rome server: whose token it has, and the projects that take notes from it.
+    struct Connection: Identifiable {
+        let server: String
+        var account: Account?
+        var tokenInfo: TokenInfo?
+        var projects: [Project] = []
+        var error: String?
+        var busy = false
+        var live = false // WebSocket connected
+        var rejected = false // Rome answered 401 for the saved token: it needs a new one
+        var loadedAt = Date.distantPast
+        var handle = "" // the token's own, left out of @mentions
+        var id: String { server }
+        var host: String { Rome.host(server) }
+        func web(_ path: String) -> URL { Rome.web(server, path) }
+    }
+
+    @Published private(set) var connections: [Connection] = [] { didSet { Self.choices.set(connections.flatMap(\.projects)) } }
+    /// Adding a server or replacing a token in Settings: what went wrong, and whether it's checking one.
+    @Published private(set) var entryError: String?
+    @Published private(set) var entryBusy = false
 
     /// The projects the comment boxes offer (empty when not connected). The capture code isn't on the main actor.
     nonisolated static let choices = ProjectChoices()
 
-    private var token = Keychain.token
+    private var tokens: [String: String] = [:] // server → token
+    private var sockets: [String: RomeSocket] = [:]
     private var sending: Set<String> = []
     private var again: Set<String> = [] // changed while syncing: run once more
     private var scheduled: Set<String> = []
-    private let socket = RomeSocket()
     private var bag = Set<AnyCancellable>()
 
-    var hasToken: Bool { token != nil }
+    /// Every server's, in the order the servers were added.
+    var projects: [Project] { connections.flatMap(\.projects) }
+    /// The first server whose account loaded: comments carry its name.
+    var primary: Connection? { connections.first { $0.account != nil } }
+    var isConnected: Bool { primary != nil }
+    var rejected: Bool { connections.contains(where: \.rejected) }
     /// rome_pat_8no3PJma…: the part Rome itself shows to tell tokens apart.
-    var maskedToken: String? { token.map { String($0.prefix(17)) + "…" } }
-    func dismissError() { error = nil }
-    private var client: RomeClient? {
-        guard let token, Rome.isConfigured else { return nil }
-        return RomeClient(server: Rome.server, token: token)
+    func maskedToken(_ server: String) -> String? { tokens[server].map { String($0.prefix(17)) + "…" } }
+    func dismissEntryError() { entryError = nil }
+
+    private func connection(_ server: String) -> Connection? { connections.first { $0.server == server } }
+
+    private func edit(_ server: String, _ change: (inout Connection) -> Void) {
+        guard let i = connections.firstIndex(where: { $0.server == server }) else { return }
+        change(&connections[i])
     }
+
+    private func client(_ server: String) -> RomeClient? { tokens[server].map { RomeClient(server: server, token: $0) } }
 
     private init() {
-        socket.onEvent = { [weak self] in self?.handle($0) }
-        socket.onResync = { [weak self] in Task { await self?.syncAll(); await self?.importAll() } }
-        socket.onLive = { [weak self] in self?.live = $0 }
-        socket.onAuthFailed = { [weak self] in self?.reject("The token was rejected. It may have been revoked or have expired") }
+        Rome.migrate()
+        for server in Rome.servers {
+            var c = Connection(server: server)
+            if let token = Keychain.token(for: server) {
+                tokens[server] = token
+            } else {
+                c.rejected = true
+                c.error = "No token for this server on this Mac"
+            }
+            connections.append(c)
+        }
         Settings.shared.$ticketsProject.dropFirst().receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.updateSocket() }.store(in: &bag)
+            .sink { [weak self] _ in self?.updateSockets() }.store(in: &bag)
     }
 
-    // MARK: account
+    // MARK: servers
 
-    /// Checks a server and token with GET /me, then keeps them (the token in the Keychain). Without a new token it
-    /// tries the saved one. One that fails leaves the current server and token in place.
+    /// Checks a server and token with GET /me, then keeps them (the token in the Keychain): a new server is added,
+    /// a connected one takes the new token. One that fails changes nothing.
     @discardableResult
-    func connect(server: String, token new: String?) async -> Bool {
-        let s = Rome.normalize(server)
-        guard Rome.isValid(s) else { error = "Enter your Rome server's address, like https://rome.example.com"; return false }
-        guard let t = new.map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) }).flatMap({ $0.isEmpty ? nil : $0 }) ?? token
-        else { return false }
-        if let problem = Rome.problem(with: t) { error = problem; return false }
-        busy = true
-        defer { busy = false }
+    func connect(server: String, token: String) async -> Bool {
+        let s = Rome.normalize(server), t = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Rome.isValid(s) else { entryError = "Enter your Rome server's address, like https://rome.example.com"; return false }
+        guard !t.isEmpty else { return false }
+        if let problem = Rome.problem(with: t) { entryError = problem; return false }
+        entryBusy = true
+        defer { entryBusy = false }
         let c = RomeClient(server: s, token: t), me: [String: Any]
         do {
             me = try await c.call("GET", "/me")
         } catch {
-            self.error = error.localizedDescription
+            entryError = error.localizedDescription
             return false
         }
-        Settings.shared.romeServer = s
-        Keychain.setToken(t)
-        token = t
-        rejected = false
-        do { // connected from here on; projects that don't load show as an error, and the next refresh retries
-            try await load(me, c)
-            error = nil
-        } catch {
-            self.error = error.localizedDescription
+        entryError = nil
+        Keychain.setToken(t, for: s)
+        tokens[s] = t
+        if connection(s) == nil {
+            connections.append(Connection(server: s))
+            Rome.servers = connections.map(\.server)
         }
-        updateSocket()
+        edit(s) {
+            $0.rejected = false
+            $0.error = nil
+            $0.busy = true
+        }
+        defer { edit(s) { $0.busy = false } }
+        do { // connected from here on; projects that don't load show as an error, and the next refresh retries
+            try await load(me, c, s)
+        } catch {
+            edit(s) { $0.error = error.localizedDescription }
+        }
+        updateSocket(s)
         return true
     }
 
-    /// Forgets the token on this Mac. With `revoke`, Rome stops accepting it too (a token may revoke itself).
-    func disconnect(revoke: Bool = false) async {
-        if revoke, let client, let id = tokenInfo?.id {
+    /// Forgets a server and its token on this Mac. With `revoke`, Rome stops accepting the token too (a token may
+    /// revoke itself). Its comments stay here, without syncing until the server is connected again.
+    func disconnect(_ server: String, revoke: Bool = false) async {
+        if revoke, let client = client(server), let id = connection(server)?.tokenInfo?.id {
             do {
                 _ = try await client.call("POST", "/me/tokens/\(id)/revoke")
             } catch {
-                self.error = "Not revoked: \(error.localizedDescription)"
+                edit(server) { $0.error = "Not revoked: \(error.localizedDescription)" }
                 return
             }
         }
-        Keychain.setToken(nil)
-        token = nil
-        account = nil
-        tokenInfo = nil
-        rejected = false
-        projects = []
-        error = nil
-        Settings.shared.ticketsProject = nil
-        updateSocket()
+        Keychain.setToken(nil, for: server)
+        tokens[server] = nil
+        connections.removeAll { $0.server == server }
+        Rome.servers = connections.map(\.server)
+        sockets.removeValue(forKey: server)?.stop()
+        if Settings.shared.ticketsProject.flatMap(ProjectRef.split)?.server == server { Settings.shared.ticketsProject = nil }
     }
 
-    /// Who the token belongs to and which projects take notes, then goes live. Quiet at launch; errors show in Settings.
+    /// Every server at once: who the token belongs to and which projects take notes, then live. Quiet at launch;
+    /// errors show in Settings.
     func refresh() async {
-        guard let client, !busy, !rejected else { return }
-        busy = true
-        defer { busy = false }
-        do {
-            try await load(try await client.call("GET", "/me"), client)
-            error = nil
-            rejected = false
-            updateSocket()
-        } catch let e as RomeError where e.status == 401 {
-            reject(e.message)
-        } catch {
-            self.error = error.localizedDescription
+        let servers = connections.map(\.server)
+        await withTaskGroup(of: Void.self) { group in
+            for s in servers { group.addTask { await self.refresh(s) } }
         }
     }
 
-    private var loadedAt = Date.distantPast
+    func refresh(_ server: String) async {
+        guard let client = client(server), let c = connection(server), !c.busy, !c.rejected else { return }
+        edit(server) { $0.busy = true }
+        defer { edit(server) { $0.busy = false } }
+        do {
+            try await load(try await client.call("GET", "/me"), client, server)
+            edit(server) {
+                $0.error = nil
+                $0.rejected = false
+            }
+            updateSocket(server)
+        } catch let e as RomeError where e.status == 401 {
+            reject(server, e.message)
+        } catch {
+            edit(server) { $0.error = error.localizedDescription }
+        }
+    }
 
     /// Comment mode is starting: projects (and their domains) older than 10 minutes load again for the next comment.
     func refreshIfStale() {
-        if Date().timeIntervalSince(loadedAt) > 600 { Task { await refresh() } }
+        for c in connections where Date().timeIntervalSince(c.loadedAt) > 600 {
+            let s = c.server
+            Task { await refresh(s) }
+        }
     }
 
     /// The saved token stopped working: keep it until a new one replaces it, but stop syncing with it.
-    private func reject(_ message: String) {
-        rejected = true
-        account = nil
-        tokenInfo = nil
-        projects = []
-        error = message
-        updateSocket()
+    private func reject(_ server: String, _ message: String) {
+        edit(server) {
+            $0.rejected = true
+            $0.account = nil
+            $0.tokenInfo = nil
+            $0.projects = []
+            $0.error = message
+        }
+        updateSocket(server)
     }
 
-    private var handle = ""
-
-    private func load(_ me: [String: Any], _ c: RomeClient) async throws {
-        setUser(me)
-        tokenInfo = account?.service == false ? await loadTokenInfo(c) : nil
-        try await loadProjects(c)
+    private func load(_ me: [String: Any], _ c: RomeClient, _ server: String) async throws {
+        setUser(me, server)
+        let info = connection(server)?.account?.service == false ? await loadTokenInfo(c, server) : nil
+        edit(server) { $0.tokenInfo = info }
+        try await loadProjects(c, server)
     }
 
-    private func setUser(_ me: [String: Any]) {
-        let name = me["name"] as? String ?? ""
-        handle = me["handle"] as? String ?? ""
-        account = Account(name: name, handle: handle, email: me["email"] as? String ?? "",
-                          avatar: URL(string: me["avatar_url"] as? String ?? ""),
-                          orgAdmin: me["org_role"] as? String == "admin", service: me["kind"] as? String == "service")
-        if !name.isEmpty, Settings.shared.author != name { Settings.shared.author = name } // comments carry your Rome name
+    private func setUser(_ me: [String: Any], _ server: String) {
+        let name = me["name"] as? String ?? "", handle = me["handle"] as? String ?? ""
+        edit(server) {
+            $0.handle = handle
+            $0.account = Account(name: name, handle: handle, email: me["email"] as? String ?? "",
+                                 avatar: URL(string: me["avatar_url"] as? String ?? ""),
+                                 orgAdmin: me["org_role"] as? String == "admin", service: me["kind"] as? String == "service")
+        }
+        // Comments carry your Rome name; the first server's where they differ.
+        if primary?.server == server, !name.isEmpty, Settings.shared.author != name { Settings.shared.author = name }
     }
 
     /// This token among GET /me/tokens, by its prefix. Only for showing it, so failures just hide it.
-    private func loadTokenInfo(_ c: RomeClient) async -> TokenInfo? {
-        guard let prefix = token.flatMap(Rome.prefix(of:)),
+    private func loadTokenInfo(_ c: RomeClient, _ server: String) async -> TokenInfo? {
+        guard let prefix = tokens[server].flatMap(Rome.prefix(of:)),
               let items = try? await c.call("GET", "/me/tokens")["items"] as? [[String: Any]],
               let t = items.first(where: { $0["prefix"] as? String == prefix && $0["state"] as? String == "active" }),
               let id = t["id"] as? String else { return nil }
@@ -416,27 +534,31 @@ final class Tickets: ObservableObject {
                          lastUsed: ISO.date(t["last_used_at"] as? String), expires: ISO.date(t["expires_at"] as? String))
     }
 
-    /// The projects, then each one's labels and its people for @mentions (what doesn't load just isn't offered).
-    private func loadProjects(_ c: RomeClient) async throws {
+    /// The server's projects, then each one's labels and its people for @mentions (what doesn't load just isn't offered).
+    private func loadProjects(_ c: RomeClient, _ server: String) async throws {
         var list: [Project] = try await c.list("/projects").compactMap { p in
             let viewer = p["viewer"] as? [String: Any]
             guard p["archived"] as? Bool != true, let key = p["key"] as? String,
                   (viewer?["permissions"] as? [String])?.contains("CREATE_NOTE") ?? true else { return nil }
-            return Project(key: key, name: p["name"] as? String ?? key, role: (viewer?["role"] as? [String: Any])?["name"] as? String,
+            return Project(server: server, key: key, name: p["name"] as? String ?? key,
+                           role: (viewer?["role"] as? [String: Any])?["name"] as? String,
                            domains: (p["domains"] as? [String] ?? []).map { $0.lowercased() })
         }
-        loadedAt = Date()
-        projects = list
+        edit(server) {
+            $0.loadedAt = Date()
+            $0.projects = list
+        }
+        let me = connection(server)?.handle ?? ""
         for i in list.indices {
             list[i].labels = await loadLabels(list[i].key, c)
             guard let page = try? await c.call("GET", "/principals?project=\(list[i].key)&limit=200") else { continue }
             list[i].people = (page["items"] as? [[String: Any]] ?? []).compactMap { p in
-                guard let h = p["handle"] as? String, !h.isEmpty, h != handle else { return nil }
+                guard let h = p["handle"] as? String, !h.isEmpty, h != me else { return nil }
                 return Person(handle: h, name: p["name"] as? String ?? h, agent: p["kind"] as? String == "service")
             }
         }
-        projects = list
-        Task { await importAll() }
+        edit(server) { $0.projects = list }
+        Task { await importAll(server) }
     }
 
     /// The labels on the project's new notes, most used first, then those on its issues. Each list is one page.
@@ -451,18 +573,34 @@ final class Tickets: ObservableObject {
 
     // MARK: live updates
 
-    /// One topic per project: comments from the other Macs can come from any of them.
-    private func updateSocket() {
-        var keys = Set(CommentStore.shared.snapshot.compactMap { $0.ticket?.noteID != nil ? $0.ticket?.project : nil })
-        keys.formUnion(projects.map(\.key))
-        if let p = Settings.shared.ticketsProject { keys.insert(p) }
-        socket.configure(server: Rome.server, token: account != nil ? token : nil,
-                         topics: Set(keys.map { "project:" + $0 }))
+    /// The server's WebSocket, made on first use.
+    private func socket(_ server: String) -> RomeSocket {
+        if let s = sockets[server] { return s }
+        let s = RomeSocket(server: server)
+        s.onEvent = { [weak self] in self?.handle($0, on: server) }
+        s.onResync = { [weak self] in Task { await self?.syncAll(server); await self?.importAll(server) } }
+        s.onLive = { [weak self] live in self?.edit(server) { $0.live = live } }
+        s.onAuthFailed = { [weak self] in self?.reject(server, "The token was rejected. It may have been revoked or have expired") }
+        sockets[server] = s
+        return s
     }
 
-    /// An event names a note or an issue; re-sync the comments linked to it.
-    private func handle(_ e: [String: Any]) {
-        if (e["type"] as? String)?.hasPrefix("project.") == true { Task { await refresh() } } // e.g. its domains changed
+    /// One topic per project on the server: comments from the other Macs can come from any of them.
+    private func updateSocket(_ server: String) {
+        guard let c = connection(server) else { return }
+        var keys = Set(CommentStore.shared.snapshot.compactMap { $0.ticket?.noteID != nil && $0.ticket?.server == server ? $0.ticket?.project : nil })
+        keys.formUnion(c.projects.map(\.key))
+        if let d = Settings.shared.ticketsProject.flatMap(ProjectRef.split), d.server == server { keys.insert(d.key) }
+        socket(server).configure(token: c.account != nil ? tokens[server] : nil, topics: Set(keys.map { "project:" + $0 }))
+    }
+
+    private func updateSockets() {
+        for c in connections { updateSocket(c.server) }
+    }
+
+    /// An event names a note or an issue on the server; re-sync the comments linked to it.
+    private func handle(_ e: [String: Any], on server: String) {
+        if (e["type"] as? String)?.hasPrefix("project.") == true { Task { await refresh(server) } } // e.g. its domains changed
         let data = e["data"] as? [String: Any] ?? [:], entity = e["entity"] as? [String: Any] ?? [:]
         func key(_ o: Any?) -> String? { (o as? [String: Any])?["key"] as? String }
         var notes = Set<String>(), issues = Set<String>()
@@ -477,13 +615,13 @@ final class Tickets: ObservableObject {
         }
         var known = Set<String>()
         for c in CommentStore.shared.snapshot {
-            guard let t = c.ticket else { continue }
+            guard let t = c.ticket, t.server == server else { continue }
             if let n = t.noteID { known.insert(n) }
             if t.noteID.map(notes.contains) == true || t.issueKey.map(issues.contains) == true { scheduleSync(c.id) }
         }
         // New here: a comment from another Mac, or one whose closed issue was reopened.
-        let closed = Self.closed
-        for n in notes.subtracting(known).union(issues.compactMap { closed[$0] }) { Task { await importNote(id: n) } }
+        let closed = Self.closed(on: server)
+        for n in notes.subtracting(known).union(issues.compactMap { closed[$0] }) { Task { await importNote(id: n, on: server) } }
     }
 
     /// Coalesces a burst of events (e.g. a transition with a comment) into one sync.
@@ -498,54 +636,62 @@ final class Tickets: ObservableObject {
 
     // MARK: comments from the other Macs
 
-    private var importing: Set<String> = [] // note IDs
+    private var importing: Set<String> = [] // "<server> <note ID>"
 
-    /// Issue key → note ID of ANNOT comments whose issue was done when we found them: not fetched again on each
-    /// import, only when the issue changes (it may be reopened).
-    private static var closed: [String: String] {
-        get { UserDefaults.standard.dictionary(forKey: "romeClosed") as? [String: String] ?? [:] }
-        set { UserDefaults.standard.set(newValue, forKey: "romeClosed") }
+    /// Per server, issue key → note ID of ANNOT comments whose issue was done when we found them: not fetched again
+    /// on each import, only when the issue changes (it may be reopened).
+    private static func closed(on server: String) -> [String: String] {
+        UserDefaults.standard.dictionary(forKey: "romeClosedByServer")?[server] as? [String: String] ?? [:]
     }
 
-    /// Every open ANNOT comment in your projects, from any Mac: notes in Triage and the issues they became.
-    /// After loading the projects and after missed events; the WebSocket brings the new ones in between.
+    private static func setClosed(_ issue: String, _ note: String?, on server: String) {
+        var all = UserDefaults.standard.dictionary(forKey: "romeClosedByServer") ?? [:]
+        var closed = all[server] as? [String: String] ?? [:]
+        closed[issue] = note
+        all[server] = closed
+        UserDefaults.standard.set(all, forKey: "romeClosedByServer")
+    }
+
+    /// Every open ANNOT comment in your projects on the server, from any Mac: notes in Triage and the issues they
+    /// became. After loading the projects and after missed events; the WebSocket brings the new ones in between.
     /// Ours sent before ANNOT shared its comments get their metafields first, so the other Macs find them too.
-    func importAll() async {
-        guard let client else { return }
-        for c in CommentStore.shared.snapshot where !c.remote && c.ticket?.noteID != nil && c.ticket?.shared == false {
+    private func importAll(_ server: String) async {
+        guard let client = client(server) else { return }
+        for c in CommentStore.shared.snapshot where !c.remote && c.ticket?.server == server && c.ticket?.noteID != nil && c.ticket?.shared == false {
             await sync(c.id)
         }
-        for p in projects {
+        for p in connection(server)?.projects ?? [] {
             for state in ["new", "converted"] {
                 guard let notes = try? await client.list("/notes?project=\(p.key)&state=\(state)") else { continue }
-                for n in notes { await importNote(n, client) }
+                for n in notes { await importNote(n, client, server) }
             }
         }
     }
 
-    private func importNote(id: String) async {
-        guard let client, let n = try? await client.call("GET", "/notes/\(id)") else { return }
-        await importNote(n, client)
+    private func importNote(id: String, on server: String) async {
+        guard let client = client(server), let n = try? await client.call("GET", "/notes/\(id)") else { return }
+        await importNote(n, client, server)
     }
 
     /// One note, if it's an ANNOT comment this Mac doesn't have and it's still open: the comment comes from its
     /// metafields (the issue's, once triaged), then a sync brings its replies and screenshots.
-    private func importNote(_ n: [String: Any], _ client: RomeClient) async {
+    private func importNote(_ n: [String: Any], _ client: RomeClient, _ server: String) async {
         var fields = n["metafields"] as? [String: String] ?? [:]
         guard let id = fields["annot.id"], let noteID = n["id"] as? String, CommentStore.shared.comment(id) == nil,
               n["comment_id"] == nil, // merged into another issue: not a comment of its own anymore
-              importing.insert(noteID).inserted else { return }
-        defer { importing.remove(noteID) }
-        var link = TicketLink(project: (n["project"] as? [String: Any])?["key"] as? String ?? "")
+              importing.insert(server + " " + noteID).inserted else { return }
+        defer { importing.remove(server + " " + noteID) }
+        var link = TicketLink(project: (n["project"] as? [String: Any])?["key"] as? String ?? "", server: server)
         apply(n, to: &link)
         switch link.state {
         case "new":
             break
         case "converted":
-            guard let key = link.issueKey, Self.closed[key] == nil || Self.closed[key] == noteID else { return }
+            let closed = Self.closed(on: server)
+            guard let key = link.issueKey, closed[key] == nil || closed[key] == noteID else { return }
             guard let issue = try? await client.call("GET", "/issues/\(key)") else { return }
-            guard (issue["status"] as? [String: Any])?["category"] as? String != "done" else { Self.closed[key] = noteID; return }
-            Self.closed[key] = nil
+            guard (issue["status"] as? [String: Any])?["category"] as? String != "done" else { Self.setClosed(key, noteID, on: server); return }
+            Self.setClosed(key, nil, on: server)
             fields.merge(issue["metafields"] as? [String: String] ?? [:]) { $1 }
         default:
             return
@@ -565,18 +711,19 @@ final class Tickets: ObservableObject {
         link.syncedDetails = c.details
         c.ticket = link
         guard CommentStore.shared.addRemote(c) else { return }
-        updateSocket()
+        updateSocket(server)
         await sync(id)
     }
 
-    /// After missed events: re-read every linked comment.
-    func syncAll() async {
-        for c in CommentStore.shared.snapshot where c.ticket?.noteID != nil { await sync(c.id) }
+    /// After missed events: re-read every comment linked to the server.
+    private func syncAll(_ server: String) async {
+        for c in CommentStore.shared.snapshot where c.ticket?.server == server && c.ticket?.noteID != nil { await sync(c.id) }
     }
 
     // MARK: comments
 
-    /// A new comment: send it to the project picked in the comment box (nil keeps it local). Safe from any thread.
+    /// A new comment: send it to the project picked in the comment box (a `ProjectRef`; nil keeps it local).
+    /// Safe from any thread.
     nonisolated static func autoSend(_ id: String, to project: String?) {
         guard let project else { return }
         Task { @MainActor in await shared.sync(id, to: project, announce: true) }
@@ -587,18 +734,24 @@ final class Tickets: ObservableObject {
         Task { @MainActor in await shared.sync(id) }
     }
 
-    /// Pulls Rome's side of one comment, then pushes ours. The first call creates the note (Rome dedupes by
-    /// external_id). One run per comment at a time; changes during a run trigger one more.
+    /// Pulls Rome's side of one comment, then pushes ours, on the server of its project (`project` is a `ProjectRef`).
+    /// The first call creates the note (Rome dedupes by external_id). One run per comment at a time; changes during a
+    /// run trigger one more. Comments on a server that isn't connected wait for it.
     func sync(_ id: String, to project: String? = nil, announce: Bool = false) async {
-        guard let client, let c = CommentStore.shared.comment(id) else { return }
-        guard var link = c.ticket ?? project.map(TicketLink.init(project:)) else { return }
+        let target = project.flatMap(ProjectRef.split)
+        guard let c = CommentStore.shared.comment(id),
+              var link = c.ticket ?? target.map({ TicketLink(project: $0.key, server: $0.server) }) else { return }
+        if link.noteID == nil, let target { // not sent yet: wherever it's sent now
+            link.project = target.key
+            link.server = target.server
+        }
+        guard let client = client(link.server) else { return }
         guard !sending.contains(id) else { again.insert(id); return }
         sending.insert(id)
         defer {
             sending.remove(id)
             if again.remove(id) != nil { Task { await sync(id) } }
         }
-        if link.noteID == nil, let project { link.project = project }
         link.error = nil
         do {
             if link.noteID == nil {
@@ -609,12 +762,12 @@ final class Tickets: ObservableObject {
                 link.remoteStatus = "open"
                 link.syncedDetails = c.details
                 CommentStore.shared.setTicket(link, for: id)
-                updateSocket()
+                updateSocket(link.server)
                 if announce { HUD.show("Sent to \(link.project) Triage") }
             } else {
-                let project = link.project
+                let before = link.project
                 try await pull(client, id, &link)
-                if link.project != project { updateSocket() } // moved by a triager
+                if link.project != before { updateSocket(link.server) } // moved by a triager
             }
             try await pushFiles(client, id, &link)
             try await pushReplies(client, id, &link)
@@ -935,7 +1088,7 @@ final class Tickets: ObservableObject {
     }
 }
 
-/// Thread-safe copy of `Tickets.projects` for the comment boxes.
+/// Thread-safe copy of `Tickets.projects`, every server's, for the comment boxes. A project is a `ProjectRef` here.
 final class ProjectChoices: @unchecked Sendable {
     private let lock = NSLock()
     private var items: [Tickets.Project] = []
@@ -946,14 +1099,14 @@ final class ProjectChoices: @unchecked Sendable {
     /// Who can be @mentioned in a comment for `project`; everyone in any project when it's not known.
     func people(in project: String?) -> [Tickets.Person] {
         let all = self.all
-        if let p = all.first(where: { $0.key == project }) { return p.people }
+        if let p = all.first(where: { $0.id == project }) { return p.people }
         var seen = Set<String>()
         return all.flatMap(\.people).filter { seen.insert($0.handle).inserted }
     }
 
     /// The labels to suggest in a comment for `project`.
     func labels(in project: String?) -> [String] {
-        all.first { $0.key == project }?.labels ?? []
+        all.first { $0.id == project }?.labels ?? []
     }
 
     /// Where a comment is made, for picking its project: the page's host ("shop.acme.com"), or "app:<bundle ID>"
@@ -965,47 +1118,79 @@ final class ProjectChoices: @unchecked Sendable {
         return bundleID.isEmpty ? nil : "app:" + bundleID
     }
 
-    /// The project whose domains cover `place`: a domain itself (or www. in front of it) before *.wildcards,
-    /// the longest wildcard first. A wildcard covers the bare domain too.
-    func match(_ place: String) -> (key: String, rule: String)? {
+    /// The project whose domains cover `place`, on any server: a domain itself (or www. in front of it) before
+    /// *.wildcards, the longest wildcard first. A wildcard covers the bare domain too.
+    func match(_ place: String) -> (project: String, rule: String)? {
         guard !place.hasPrefix("app:") else { return nil }
         let bare = place.hasPrefix("www.") ? String(place.dropFirst(4)) : place
-        var best: (key: String, rule: String, score: Int)?
+        var best: (project: String, rule: String, score: Int)?
         for p in all {
             for rule in p.domains {
                 let score: Int
                 if rule == place || rule == bare { score = 1000 + rule.count }
                 else if rule.hasPrefix("*."), bare == rule.dropFirst(2) || place.hasSuffix(rule.dropFirst(1)) { score = rule.count }
                 else { continue }
-                if score > best?.score ?? 0 { best = (p.key, rule, score) }
+                if score > best?.score ?? 0 { best = (p.id, rule, score) }
             }
         }
-        return best.map { ($0.key, $0.rule) }
+        return best.map { ($0.project, $0.rule) }
     }
 
     /// Where a new comment at `place` goes: the project whose domains cover it, else the last pick there, else the
     /// default. `why` says which, for the comment box; nil for the default.
     func pick(for place: String?) -> (project: String?, why: String?) {
         let all = self.all
-        func known(_ key: String?) -> String? { key.flatMap { k in all.contains { $0.key == k } ? k : nil } }
-        if let place, let m = match(place) { return (m.key, "matches \(m.rule)") }
+        func known(_ ref: String?) -> String? { ref.flatMap { r in all.contains { $0.id == r } ? r : nil } }
+        if let place, let m = match(place) { return (m.project, "matches \(m.rule)") }
         if let place, let last = Settings.lastPick(at: place), last.isEmpty || known(last) != nil {
             return (known(last), place.hasPrefix("app:") ? "last used in this app" : "last used on this site")
         }
-        return (known(Settings.ticketsProjectKey), nil)
+        return (known(Settings.ticketsProjectRef), nil)
     }
 
-    /// For the web overlay: {projects: [{key, name, labels, people: [{handle, name, agent}]}], project: the pick for this page, why}.
+    /// A web comment box's pick. Overlays loaded before ANNOT took several servers (open tabs keep theirs until
+    /// reloaded) name a project by its key alone: that's the pick for the page if it has that key, else the first.
+    func resolve(_ value: String?, at place: String?) -> String? {
+        guard let value, !value.isEmpty else { return nil }
+        if ProjectRef.split(value) != nil { return value }
+        if let p = pick(for: place).project, ProjectRef.split(p)?.key == value { return p }
+        return all.first { $0.key == value }?.id
+    }
+
+    /// For the web overlay: {projects: [{id, key, name, server, labels, people: [{handle, name, agent}]}], project_id: the
+    /// pick for this page, why}. `server` is the host when there are several, else "". `project` is the pick's key,
+    /// for overlays loaded before there were several.
     func overlayOptions(for place: String?) -> [String: Any] {
         let all = self.all
         guard !all.isEmpty else { return [:] }
+        let several = Set(all.map(\.server)).count > 1
         var o: [String: Any] = ["projects": all.map { p in
-            ["key": p.key, "name": p.name, "labels": p.labels, "people": p.people.map { ["handle": $0.handle, "name": $0.name, "agent": $0.agent] }] as [String: Any]
+            ["id": p.id, "key": p.key, "name": p.name, "server": several ? p.host : "", "labels": p.labels,
+             "people": p.people.map { ["handle": $0.handle, "name": $0.name, "agent": $0.agent] }] as [String: Any]
         }]
         let pick = pick(for: place)
-        o["project"] = pick.project
+        o["project_id"] = pick.project
+        o["project"] = pick.project.flatMap(ProjectRef.split)?.key
         o["why"] = pick.why
         return o
+    }
+}
+
+/// Projects by server, for the pickers: `host` names the server when there are several, nil with only one.
+struct ProjectGroup: Identifiable {
+    let server: String
+    let host: String?
+    var projects: [Tickets.Project]
+    var id: String { server }
+
+    static func of(_ projects: [Tickets.Project]) -> [ProjectGroup] {
+        var out: [ProjectGroup] = []
+        for p in projects {
+            if let i = out.firstIndex(where: { $0.server == p.server }) { out[i].projects.append(p) }
+            else { out.append(ProjectGroup(server: p.server, host: nil, projects: [p])) }
+        }
+        guard out.count > 1 else { return out }
+        return out.map { ProjectGroup(server: $0.server, host: Rome.host($0.server), projects: $0.projects) }
     }
 }
 
