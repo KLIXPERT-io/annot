@@ -39,7 +39,7 @@ make logs                          # what the browser bridge does
 
 To always sign with the same certificate, put `CODESIGN_IDENTITY="…"` in `signing.env` next to `build.sh` (git-ignored).
 
-On first launch a setup guide walks through each permission below, one step at a time: a picture of where to turn it on (in German when macOS is), a live check that turns green, and a last step to restart the browsers. It opens again from **Setup Guide…** in the menu or **Settings › Permissions**. **Settings…** (⌘, in the menu) has three tabs: **General** (name, comment and screenshot shortcuts, **Open at login**, where comments are stored), **Account** (Rome servers, see below) and **Permissions**:
+On first launch a setup guide walks through each permission below, one step at a time: a picture of where to turn it on (in German when macOS is), a live check that turns green, and a last step to restart the browsers. It opens again from **Setup Guide…** in the menu or **Settings › Permissions**. **Settings…** (⌘, in the menu) has three tabs: **General** (name, comment and screenshot shortcuts, **Open at login**, where comments are stored, clearing the local cache), **Account** (Rome servers, see below) and **Permissions**:
 
 | Permission | Why |
 | --- | --- |
@@ -137,6 +137,21 @@ sqlite3 ~/Library/Application\ Support/ANNOT/comments.sqlite \
 ```
 
 The app keeps the comments in memory. Edit them through the app; rows written to the database from outside show up after the app restarts.
+
+### Clearing the local cache
+
+**Settings › General › Clear Local Cache…** removes what this Mac only keeps a copy of. The row shows how much that is, and nothing changes in Rome.
+
+| Goes | Stays |
+| --- | --- |
+| Colleagues' comments with their screenshots. The open ones load again right away | Your open comments: only this Mac can edit their drawings and details |
+| Your resolved comments that became an issue in Rome | Your comments dismissed in Triage, because Rome deletes those after 30 days |
+| Screenshots whose comment is gone | Local projects, and everything else that's only on this Mac |
+| Downloaded web data | Anything Rome doesn't have yet, such as a reply or drawing that couldn't be sent |
+
+Before one of your own comments goes, ANNOT checks that Rome still has it. If a server doesn't answer, everything from it stays, and Settings says how many comments that is. When an issue is reopened later, its comment comes back as a copy: you can reply to it and resolve it, but no longer change its drawing or details.
+
+To get rid of what stays, delete it in the Comments window: single comments, a selection, or a whole local project.
 
 ## How it fits together
 

@@ -244,14 +244,7 @@ private struct GeneralSettings: View {
             } footer: {
                 if let loginError { Text(loginError).font(.caption).foregroundStyle(.red) }
             }
-            Section("Storage") {
-                LabeledContent {
-                    Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([CommentStore.databaseURL]) }
-                } label: {
-                    Text("Comments and screenshots")
-                    Text((CommentStore.directory.path as NSString).abbreviatingWithTildeInPath).truncationMode(.middle)
-                }
-            }
+            StorageSection()
         }
         .settingsPage()
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in login = LaunchAtLogin.status }
@@ -266,6 +259,68 @@ private struct GeneralSettings: View {
             loginError = "Couldn't \(on ? "add ANNOT to" : "remove ANNOT from") Login Items: \(error.localizedDescription)"
         }
         login = LaunchAtLogin.status
+    }
+}
+
+/// Where comments are, and clearing what this Mac only has copies of (see `Tickets.clearCache`).
+private struct StorageSection: View {
+    @ObservedObject private var store = CommentStore.shared
+    @State private var cache: LocalCache?
+    @State private var confirming = false
+    @State private var clearing = false
+    @State private var cleared: LocalCache?
+
+    var body: some View {
+        Section {
+            LabeledContent {
+                Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([CommentStore.databaseURL]) }
+            } label: {
+                Text("Comments and screenshots")
+                Text((CommentStore.directory.path as NSString).abbreviatingWithTildeInPath).truncationMode(.middle)
+            }
+            LabeledContent {
+                if clearing { ProgressView().controlSize(.small) }
+                Button(clearing ? "Clearing…" : "Clear Local Cache…") { confirming = true }.disabled(clearing || cache?.isEmpty != false)
+            } label: {
+                Text("Local cache")
+                Text(cache.map { $0.isEmpty ? "Nothing to clear" : summary($0) } ?? "…")
+            }
+            .onAppear(perform: measure)
+            .onChange(of: store.all.count) { measure() }
+            .confirmationDialog("Clear the local cache?", isPresented: $confirming) {
+                Button("Clear Local Cache", role: .destructive, action: clear)
+            } message: {
+                Text("""
+                    Goes: downloads, colleagues' comments, and yours that are resolved and became an issue in Rome, with their \
+                    screenshots. Nothing changes in Rome, and colleagues' open ones load again.
+
+                    Stays: your open comments, your local projects, and anything of yours that Rome doesn't have.
+                    """)
+            }
+        } header: {
+            Text("Storage")
+        } footer: {
+            if let cleared {
+                Text((cleared.isEmpty ? "Nothing cleared." : "Cleared \(summary(cleared)).")
+                     + (cleared.unconfirmed > 0 ? " \(Comment.count(cleared.unconfirmed)) stayed: Rome didn't answer, or no longer has \(cleared.unconfirmed == 1 ? "it" : "them")." : ""))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func summary(_ c: LocalCache) -> String {
+        Int64(c.bytes).formatted(.byteCount(style: .file)) + (c.comments > 0 ? ", with \(Comment.count(c.comments))" : "")
+    }
+
+    private func measure() { if !clearing { cache = Tickets.shared.cache() } }
+
+    private func clear() {
+        clearing = true
+        Task {
+            cleared = await Tickets.shared.clearCache()
+            clearing = false
+            measure()
+        }
     }
 }
 

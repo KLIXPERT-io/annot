@@ -716,6 +716,7 @@ enum Thumbs {
     private static let cache = NSCache<NSString, NSImage>()
 
     static func forget(_ path: String) { cache.removeObject(forKey: path as NSString) }
+    static func forgetAll() { cache.removeAllObjects() }
 
     static func image(_ path: String?) -> NSImage? {
         guard let path else { return nil }

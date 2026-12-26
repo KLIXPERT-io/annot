@@ -590,7 +590,7 @@ final class Tickets: ObservableObject {
         if let s = sockets[server] { return s }
         let s = RomeSocket(server: server)
         s.onEvent = { [weak self] in self?.handle($0, on: server) }
-        s.onResync = { [weak self] in Task { await self?.syncAll(server); await self?.importAll(server) } }
+        s.onResync = { [weak self] in Task { await self?.syncAll(server); await self?.importAll(server, closed: true) } }
         s.onLive = { [weak self] live in self?.edit(server) { $0.live = live } }
         s.onAuthFailed = { [weak self] in self?.reject(server, "The token was rejected. It may have been revoked or have expired") }
         sockets[server] = s
@@ -667,7 +667,9 @@ final class Tickets: ObservableObject {
     /// Every open ANNOT comment in your projects on the server, from any Mac: notes in Triage and the issues they
     /// became. After loading the projects and after missed events; the WebSocket brings the new ones in between.
     /// Ours sent before ANNOT shared its comments get their metafields first, so the other Macs find them too.
-    private func importAll(_ server: String) async {
+    /// Issues known to be done are looked at again only with `closed`: the stream says when one is reopened, unless
+    /// it lost its place.
+    private func importAll(_ server: String, closed: Bool = false) async {
         guard let client = client(server) else { return }
         for c in CommentStore.shared.snapshot where !c.remote && c.ticket?.server == server && c.ticket?.noteID != nil && c.ticket?.shared == false {
             await sync(c.id)
@@ -675,7 +677,11 @@ final class Tickets: ObservableObject {
         for p in connection(server)?.projects ?? [] {
             for state in ["new", "converted"] {
                 guard let notes = try? await client.list("/notes?project=\(p.key)&state=\(state)") else { continue }
-                for n in notes { await importNote(n, client, server) }
+                let done = closed ? [:] : Self.closed(on: server)
+                for n in notes {
+                    if let key = (n["issue"] as? [String: Any])?["key"] as? String, let id = done[key], id == n["id"] as? String { continue }
+                    await importNote(n, client, server)
+                }
             }
         }
     }
@@ -730,6 +736,55 @@ final class Tickets: ObservableObject {
     /// After missed events: re-read every comment linked to the server.
     private func syncAll(_ server: String) async {
         for c in CommentStore.shared.snapshot where c.ticket?.server == server && c.ticket?.noteID != nil { await sync(c.id) }
+    }
+
+    // MARK: local cache
+
+    /// Whether this copy of a comment can go because Rome keeps it as it is here: a colleague's (one that's open loads
+    /// again), or ours once it became an issue and that's done. Ours that are open stay, since only this Mac can edit
+    /// their drawing and details. So do ours dismissed in Triage, which Rome deletes after 30 days.
+    private func isCopy(_ c: Comment) -> Bool {
+        guard let t = c.ticket, t.noteID != nil, t.error == nil, t.syncedStatus == c.status, !sending.contains(c.id),
+              c.replies.allSatisfy({ $0.remoteID != nil }) else { return false }
+        if c.remote { return true }
+        let done = t.issueKey != nil && !c.isOpen && (t.remoteStatus == c.status || !t.ownsIssue) // resolving may wait for approval
+        return done && c.details == t.syncedDetails ?? "" && pendingFiles(c, t).isEmpty
+    }
+
+    /// What `clearCache` would remove now: the copies from the servers that are connected, screenshots without a
+    /// comment, and downloaded web data.
+    func cache() -> LocalCache {
+        let copies = CommentStore.shared.snapshot.filter { c in isCopy(c) && connection(c.ticket!.server)?.account != nil }
+        return LocalCache(copies: copies, leftovers: CommentStore.shared.leftovers)
+    }
+
+    /// Clears the local cache (Settings › General) and returns what went. Rome has the last word: copies go only once
+    /// their project answered, and ours only if it still has the note. Then colleagues' open comments load again.
+    func clearCache() async -> LocalCache {
+        let store = CommentStore.shared
+        // A copy that failed to sync may only have been offline: once more, or it would stay.
+        for c in store.snapshot where c.ticket?.noteID != nil && c.ticket?.error != nil { await sync(c.id) }
+        var confirmed = Set<String>()
+        for (ref, copies) in Dictionary(grouping: store.snapshot.filter(isCopy), by: { $0.ticket!.ref }) {
+            guard let p = ProjectRef.split(ref), let client = client(p.server),
+                  let notes = try? await client.list("/notes?project=\(p.key)&state=converted") else { continue } // offline, or not our project anymore
+            let kept = Set(notes.compactMap { $0["id"] as? String })
+            confirmed.formUnion(copies.filter { $0.remote || kept.contains($0.ticket!.noteID!) }.map(\.id))
+        }
+        let copies = store.snapshot.filter { confirmed.contains($0.id) && isCopy($0) } // still, after asking
+        for t in copies.compactMap(\.ticket) where t.ownsIssue && t.remoteStatus == "resolved" {
+            Self.setClosed(t.issueKey!, t.noteID, on: t.server) // comes back when the issue is reopened
+        }
+        var cleared = LocalCache(copies: copies, leftovers: store.leftovers)
+        store.delete(Set(copies.map(\.id)))
+        cleared.unconfirmed = store.snapshot.filter(isCopy).count
+        for f in store.leftovers { try? FileManager.default.removeItem(at: f) }
+        store.compact()
+        URLCache.shared.removeAllCachedResponses()
+        Thumbs.forgetAll()
+        for c in connections { await importAll(c.server) }
+        for _ in 0..<20 where LocalCache.downloads > 0 { try? await Task.sleep(for: .milliseconds(100)) } // URLCache clears in the background
+        return cleared
     }
 
     // MARK: comments
@@ -1097,6 +1152,28 @@ final class Tickets: ObservableObject {
             if !link.files.contains(tag) { out.append((tag, a)) }
         }
         return out
+    }
+}
+
+/// What clearing the local cache removes, or removed.
+struct LocalCache {
+    let comments: Int
+    let bytes: Int
+    /// Copies that stayed because Rome didn't answer, or no longer has them.
+    var unconfirmed = 0
+
+    var isEmpty: Bool { comments == 0 && bytes == 0 }
+
+    init(copies: [Comment], leftovers: [URL]) {
+        comments = copies.count
+        let files = copies.flatMap(\.files).map(URL.init(fileURLWithPath:)) + leftovers
+        bytes = files.reduce(Self.downloads) { $0 + ((try? $1.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0) }
+    }
+
+    /// Web data URLCache keeps on disk. An empty one still counts its database (80 to 150 kB), which isn't worth showing.
+    static var downloads: Int {
+        let n = URLCache.shared.currentDiskUsage
+        return n > 200_000 ? n : 0
     }
 }
 

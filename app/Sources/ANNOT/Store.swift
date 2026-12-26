@@ -353,6 +353,28 @@ final class CommentStore: ObservableObject, @unchecked Sendable {
         }
     }
 
+    // MARK: leftovers
+
+    /// Screenshots whose comment is gone, e.g. from a download that finished after it was deleted.
+    var leftovers: [URL] {
+        let files = (try? FileManager.default.contentsOfDirectory(at: Self.screenshotsURL, includingPropertiesForKeys: nil)) ?? []
+        return lock.withLock {
+            files.filter { f in
+                guard f.pathExtension == "png", f.lastPathComponent.hasPrefix("cmt_") else { return false }
+                return items[f.deletingPathExtension().lastPathComponent.replacingOccurrences(of: "-annotated", with: "")] == nil
+            }
+        }
+    }
+
+    /// After deleting a lot: gives the space back, and what was deleted is gone from the file too. VACUUM writes to the
+    /// -wal file, so only the checkpoint after it shrinks both.
+    func compact() {
+        lock.withLock {
+            run("VACUUM")
+            run("PRAGMA wal_checkpoint(TRUNCATE)")
+        }
+    }
+
     // MARK: SQLite
 
     private func openDatabase() {
