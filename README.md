@@ -9,7 +9,8 @@
 - **For developers:** web comments store the element itself: id, classes, `data-*`/`aria-*` attributes, an HTML snippet, the DOM path, CSS selector, size, font and colors. **Copy for Developer** puts all of it, plus the screenshot path, on the clipboard as Markdown.
 - **Screenshot to the clipboard (⌥⇧⌘4):** the screens freeze; drag over an area or click a window. The editor below opens on it: draw, say what it shows (printed under the image), **Copy** (⌘C). ANNOT goes back to the app you were in, so ⌘V pastes it. Nothing is saved or sent.
 - **Annotate screenshots:** click a screenshot in the Comments window (or **Annotate**) to draw arrows, boxes, text and freehand lines, each with a label. The original is kept; the drawing is saved next to it and can be edited again.
-- **Comments window (⌘K from the menu):** every comment with screenshot, thread and context. Filter Open / Resolved / All, search, reply, resolve, reopen the page in the browser it came from, copy as Markdown or JSON for an agent, delete.
+- **Comments window (⌘K from the menu):** every comment with screenshot, thread and context. Filter Open / Resolved / All and by project, search, reply, resolve, reopen the page in the browser it came from, copy one as Markdown or JSON, delete.
+- **Local projects:** collect comments under a name on this Mac, no account needed, then hand them all to an agent with **Copy All for Agent** (⇧⌘C) and delete the project when it's done.
 
 ![Comment mode: the clicked element is highlighted and the comment box picks the project for the site](docs/screenshots/compose.png)
 
@@ -49,11 +50,22 @@ On first launch a setup guide walks through each permission below, one step at a
 
 The icon is `app/AppIcon.icon`, an Icon Composer document (Xcode 26: open it in Icon Composer to edit). `build.sh` compiles it with `actool`: Liquid Glass on macOS 26, a flat icon on 14 and 15.
 
+## Local projects
+
+For work that has no project in Rome, or when you don't use Rome at all: a local project is a named list of comments that stays on this Mac.
+
+1. **Create it** while commenting: **Send to › New local project…** in any comment box, which suggests the site's or app's name. The project filter in the Comments window and **Default Project** in the menu bar can make one too.
+2. **Collect.** The project becomes the default, and ANNOT remembers it for that site or app, so your next comments go there too, whether they're on a page or in another app.
+3. **Copy it to an agent.** Pick the project in the Comments window's filter and click **Copy All for Agent** (⇧⌘C). That's one Markdown document with every comment in the list, oldest first: text, details and replies, the page or app, the element with its selector and HTML, and the path of the screenshot, which an agent on this Mac can open. It copies exactly what the list shows, so with *Open* chosen it leaves out what's resolved. For just a few, select them and use **Copy for Agent**.
+4. **Delete it** when the work is done, in the same filter menu. Its comments, replies and screenshots go with it, and the default goes back to what it was before.
+
+**Send to** in the Comments window moves one comment or a whole selection into a local project, out of it, or on to a Rome project's Triage queue. Once a comment is in Rome it belongs to its project there and can't be moved back.
+
 ## Tickets (Rome)
 
 In **Settings › Account** (or **Connect to Rome…** in the menu), each person enters their Rome server's address and connects their own personal token: **Open Rome** goes to Settings › API tokens, where you create a token and copy it, and pasting it into the field connects. Rome only creates tokens from a browser session, so the app can't make one itself. The token is kept in the Keychain. Your name, picture and projects then come from the account (`GET /me`, `/me/tokens`, `/projects`), and you pick a default project. Disconnecting can also revoke the token in Rome.
 
-**Several servers:** **Add Server…** connects another Rome, for a client or team that runs its own. Each server has its own token, account, projects and live connection, and can be replaced or disconnected on its own. Every project picker (comment boxes, **Default Project**, **Send to Triage…**, the Comments window's filter) offers the projects of all servers, under each server's name once there's more than one. Project keys only need to be unique per server: ANNOT keeps each project as `KEY@server`, and every comment remembers which server it went to. Your name comes from the first server's account. Upgrading from 0.6 keeps the one server, its token, the default project and the picks per site. Every new comment then lands in a project's **Triage queue** as an annotation note (`POST /projects/{key}/notes`): the text and element details as Markdown, the page URL, the click context, and the screenshot plus the annotated one once you draw. The note also carries the comment as metafields, which Rome passes on to the issue it becomes and which the other Macs read (see **Shared comments**): `annot.id`, `annot.author`, `annot.text`, `annot.created`, `annot.details`, `annot.anchor` (where the pin goes: the anchor as JSON without the HTML snippet, at most 2,000 characters), `os`, `page.host` and `page.url`, plus `browser` for web comments or `app` and `app.bundle_id` for the rest.
+**Several servers:** **Add Server…** connects another Rome, for a client or team that runs its own. Each server has its own token, account, projects and live connection, and can be replaced or disconnected on its own. Every project picker (comment boxes, **Default Project**, **Send to**, the Comments window's filter) offers the projects of all servers, each under its server's name once there are several or you have local projects. Project keys only need to be unique per server: ANNOT keeps each project as `KEY@server`, and every comment remembers which server it went to. Your name comes from the first server's account. Upgrading from 0.6 keeps the one server, its token, the default project and the picks per site. Every new comment then lands in a project's **Triage queue** as an annotation note (`POST /projects/{key}/notes`): the text and element details as Markdown, the page URL, the click context, and the screenshot plus the annotated one once you draw. The note also carries the comment as metafields, which Rome passes on to the issue it becomes and which the other Macs read (see **Shared comments**): `annot.id`, `annot.author`, `annot.text`, `annot.created`, `annot.details`, `annot.anchor` (where the pin goes: the anchor as JSON without the HTML snippet, at most 2,000 characters), `os`, `page.host` and `page.url`, plus `browser` for web comments or `app` and `app.bundle_id` for the rest.
 
 Which project a comment goes to is decided per site, so switching between clients needs no clicks:
 
@@ -61,7 +73,9 @@ Which project a comment goes to is decided per site, so switching between client
 2. **Your last pick there.** On sites without a domain, and in apps outside the browser, every comment box (web and native) has a **Send to** picker, and ANNOT remembers what you picked for that site or app.
 3. **The default**, for places you haven't picked anything yet: **Settings › Account** or **Default Project** in the menu bar. A pick in a comment box on a site without a domain also becomes the default.
 
-The comment box says why it chose a project ("matches acme.com", "last used on this site"). Picking another project on a site that has a domain sends just that comment elsewhere; the domain still decides the next one. Projects and their domains load again when Rome reports a project change and when comment mode starts with ones older than 10 minutes. "Keep on This Mac" sends nothing. Comments made before you connected, or ones that failed, can be sent from the Comments window (**Send to Triage…** / **Retry**).
+A local project counts as a pick like any other; only a domain in Rome comes before it.
+
+The comment box says why it chose a project ("matches acme.com", "last used on this site"). Picking another project on a site that has a domain sends just that comment elsewhere; the domain still decides the next one. Projects and their domains load again when Rome reports a project change and when comment mode starts with ones older than 10 minutes. "Keep on This Mac" sends nothing. Comments made before you connected, or ones that failed, can be sent from the Comments window (**Send to…** / **Retry**).
 
 From then on it stays in sync both ways:
 
@@ -96,12 +110,14 @@ Rome's changes arrive live over the WebSocket (`wss://…/ws`, subprotocol `rome
 | Esc | cancel or close the thread |
 | ⌥⇧⌘4 | screenshot to the clipboard: drag an area or click a window (Esc, right-click or the shortcut again cancels). Configurable in Settings |
 | ⌘C or ↩ in the description | copy the screenshot with drawing and description, and go back |
+| ⇧⌘C in the Comments window | copy every comment in the list as one Markdown document for an agent |
 
 ## Where comments live
 
 ```
 ~/Library/Application Support/ANNOT/
-  comments.sqlite      one row per comment; `data` holds the full JSON (anchor, replies, screenshot_path)
+  comments.sqlite      `comments`: one row per comment; `data` holds the full JSON (anchor, replies, screenshot_path, local_project)
+                       `projects`: the local projects (id, name, created_at)
   Screenshots/<id>.png
   Screenshots/<id>-annotated.png   with arrows/boxes/labels (`annotated_screenshot_path`; the marks as JSON in `annotations`)
 ```
@@ -111,6 +127,13 @@ Anything local, such as an agent or a script, can read it:
 ```bash
 sqlite3 ~/Library/Application\ Support/ANNOT/comments.sqlite \
   "select json_extract(data,'$.text'), json_extract(data,'$.anchor.url'), json_extract(data,'$.anchor.selector'), json_extract(data,'$.anchor.dom.html'), coalesce(json_extract(data,'$.annotated_screenshot_path'), json_extract(data,'$.screenshot_path')) from comments where status='open'"
+```
+
+The open ones of one local project:
+
+```bash
+sqlite3 ~/Library/Application\ Support/ANNOT/comments.sqlite \
+  "select c.data from comments c join projects p on p.id = json_extract(c.data,'$.local_project') where p.name='Landing page' and c.status='open'"
 ```
 
 The app keeps the comments in memory. Edit them through the app; rows written to the database from outside show up after the app restarts.
@@ -136,8 +159,8 @@ More Chromium browsers with Chrome's AppleScript dictionary (Brave, Edge, Vivald
 
 ## Limits
 
-- **Shared pins need Rome:** comments kept on this Mac (no project) aren't shared, and comments sent before metafields existed are shared only once their author's ANNOT has run this version.
-- **Open tabs keep the old overlay** until reloaded, so element details only appear in tabs loaded after an update.
+- **Shared pins need Rome:** comments kept on this Mac (no project, or a local one) aren't shared, and comments sent before metafields existed are shared only once their author's ANNOT has run this version.
+- **Open tabs keep the old overlay** until reloaded, so element details and **New local project…** only appear in tabs loaded after an update.
 - **Not handled:** iframes, Shadow DOM targets, `position: fixed` pins (as in the PRD).
 - **Distribution:** a zip on GitHub releases, notarized only when built with a Developer ID certificate.
 

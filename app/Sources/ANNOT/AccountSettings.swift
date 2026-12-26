@@ -6,6 +6,7 @@ import SwiftUI
 struct AccountSettings: View {
     @ObservedObject private var settings = Settings.shared
     @ObservedObject private var tickets = Tickets.shared
+    @ObservedObject private var store = CommentStore.shared
     @State private var entry: Entry?
     @State private var disconnecting: Tickets.Connection?
 
@@ -148,12 +149,12 @@ struct AccountSettings: View {
         return Section {
             Picker("Default project", selection: $settings.ticketsProject) {
                 Text("Keep on This Mac").tag(String?.none)
-                ForEach(groups) { g in
+                ForEach(ProjectGroup.of(store.projects.map(Tickets.Project.init) + tickets.projects)) { g in
                     if let host = g.host {
-                        Section(host) { ForEach(g.projects) { Text("\($0.name) (\($0.key))").tag(String?.some($0.id)) } }
+                        Section(host) { ForEach(g.projects) { Text($0.title).tag(String?.some($0.id)) } }
                     } else {
                         Divider()
-                        ForEach(g.projects) { Text("\($0.name) (\($0.key))").tag(String?.some($0.id)) }
+                        ForEach(g.projects) { Text($0.title).tag(String?.some($0.id)) }
                     }
                 }
             }

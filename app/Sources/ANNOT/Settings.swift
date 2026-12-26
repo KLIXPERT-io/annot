@@ -25,9 +25,15 @@ final class Settings: ObservableObject {
         didSet { Self.d.set(try? JSONEncoder().encode(snipHotKey), forKey: "snipHotKey") }
     }
     @Published var doubleTapOption: Bool { didSet { Self.d.set(doubleTapOption, forKey: "doubleTapOption") } }
-    /// The project new comments go to where nothing else decides, as a `ProjectRef` (it can be on any connected
-    /// server); nil keeps them on this Mac. The servers are `Rome.servers`, their tokens in the Keychain.
-    @Published var ticketsProject: String? { didSet { Self.d.set(ticketsProject, forKey: "ticketsProject") } }
+    /// The project new comments go to where nothing else decides, as a `ProjectRef` (on any connected server, or a local
+    /// one); nil keeps them on this Mac. The servers are `Rome.servers`, their tokens in the Keychain.
+    @Published var ticketsProject: String? {
+        didSet {
+            Self.d.set(ticketsProject, forKey: "ticketsProject")
+            // A local project is temporary: when it's deleted, the default from before it is back.
+            if ProjectRef.localID(ticketsProject) != nil, ProjectRef.localID(oldValue) == nil { Self.d.set(oldValue, forKey: "defaultBeforeLocal") }
+        }
+    }
 
     /// How to start comment mode, for hints.
     var triggerLabel: String { doubleTapOption ? "⌥⌥ (double-tap Option)" : hotKey.label }
@@ -61,6 +67,13 @@ final class Settings: ObservableObject {
                 d.set(picks, forKey: "projectPicks")
             }
             if shared.ticketsProject != project { shared.ticketsProject = project }
+        }
+    }
+
+    /// A local project was deleted. Picks per site that name it just stop counting (see `ProjectChoices.pick`).
+    static func projectGone(_ ref: String) {
+        DispatchQueue.main.async {
+            if shared.ticketsProject == ref { shared.ticketsProject = d.string(forKey: "defaultBeforeLocal") }
         }
     }
 

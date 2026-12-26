@@ -128,11 +128,12 @@ final class BrowserBridge: @unchecked Sendable {
     private func create(_ e: [String: Any], from browser: Browser) {
         guard let text = e["text"] as? String, var anchor = e["anchor"] as? [String: Any] else { return }
         anchor["browser"] = browser.bundleID
-        let comment = CommentStore.shared.create(text: text, title: e["title"] as? String ?? "", labels: e["labels"] as? [String] ?? [],
-                                                  anchor: anchor, tempId: e["tempId"] as? String)
-        // The comment box's pick (null: keep local); no picker shown means the default.
+        // The comment box's pick (null: keep local), or a name for a new local project; no picker shown means the default.
         let place = ProjectChoices.place(url: anchor["url"] as? String)
-        let project = e.keys.contains("project") ? Tickets.choices.resolve(e["project"] as? String, at: place) : Settings.ticketsProjectRef
+        let project = (e["new_project"] as? String).flatMap(LocalProject.clean).map { CommentStore.shared.project(named: $0).ref }
+            ?? (e.keys.contains("project") ? Tickets.choices.resolve(e["project"] as? String, at: place) : Settings.ticketsProjectRef)
+        let comment = CommentStore.shared.create(text: text, title: e["title"] as? String ?? "", labels: e["labels"] as? [String] ?? [],
+                                                  anchor: anchor, tempId: e["tempId"] as? String, project: project)
         if e.keys.contains("project") { Settings.chooseProject(project, at: place) }
         // Viewport origin on screen = mouse position on screen − position in the viewport (from the click).
         guard let screen = e["screen"] as? [String: Any], let client = e["client"] as? [String: Any] else {

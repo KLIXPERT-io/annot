@@ -191,10 +191,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         guard menu == statusItem.menu else { return }
         let projects = Tickets.choices.all, current = Settings.shared.ticketsProject
-        projectItem.isHidden = projects.isEmpty
         connectItem.isHidden = Tickets.shared.isConnected && !Tickets.shared.rejected
         connectItem.title = Tickets.shared.rejected ? "Reconnect to Rome…" : "Connect to Rome…"
-        projectItem.title = "Default Project: " + (projects.first { $0.id == current }?.key ?? "This Mac only")
+        projectItem.title = "Default Project: " + (projects.first { $0.id == current }?.short ?? "This Mac only")
         let submenu = projectItem.submenu
         submenu?.removeAllItems()
         func choice(_ title: String, _ ref: String?) {
@@ -205,10 +204,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             submenu?.addItem(i)
         }
         choice("Keep on This Mac", nil)
-        for g in ProjectGroup.of(projects) { // under each server's name when there are several
+        submenu?.addItem(item("New Local Project…", #selector(newProject)))
+        for g in ProjectGroup.of(projects) { // each under its heading when there are several
             submenu?.addItem(.separator())
             if let host = g.host { submenu?.addItem(.sectionHeader(title: host)) }
-            for p in g.projects { choice("\(p.name) (\(p.key))", p.id) }
+            for p in g.projects { choice(p.title, p.id) }
         }
 
         let open = CommentStore.shared.all.filter(\.isOpen).count
@@ -267,6 +267,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Settings.shared.ticketsProject = sender.representedObject as? String
         HUD.show(sender.representedObject == nil ? "By default, comments stay on this Mac" : "Default project: \(sender.title)")
     }
+
+    @objc private func newProject() { _ = ProjectPrompt.start() }
 
     @objc func quit() { NSApp.terminate(nil) }
 

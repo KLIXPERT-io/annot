@@ -12,11 +12,13 @@
   const PIN = 32;
   const TITLE_AFTER = 80; // a longer first line asks for a title (Comment.titleAfter)
   const LABEL_COUNT = 20, LABEL_LENGTH = 50; // what Rome takes (Labels in Labels.swift)
+  const NEW = '+'; // the picker's value for a new local project
+  const NAME_LENGTH = 60; // LocalProject.maxLength
   const AGENT = '#9747FF';
   const COLORS = ['#0D99FF', '#F24822', '#14AE5C', '#FF7A00', '#FF24BD', '#00B5CE', '#5B6BFF'];
 
   let me = '';
-  let projects = []; // [{id, key, name, server, labels, people: [{handle, name, agent}]}] where comments can go; empty: no picker
+  let projects = []; // [{id, key, name, local, server, labels, people: [{handle, name, agent}]}] where comments can go; local: on this Mac only
   let project = null; // the pick for this page (a project's id: keys are unique only per server); null keeps comments on this Mac
   let why = ''; // why it's this project ("matches acme.com"); '' for the default
   let closeMentions = null; // set while an @ list is open
@@ -154,6 +156,9 @@ textarea::placeholder{color:#a3a3a3}
 .lbl-menu{border-top:1px solid #f0f0f0;padding:4px 0;max-height:140px;overflow-y:auto}
 .lbl-opt{padding:3px 10px 3px 44px;font-size:12px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .lbl-opt.on{background:#e8f4ff}
+.dest-name{padding:0 10px 10px 44px}
+.proj-name{display:block;width:100%;box-sizing:border-box;font:inherit;font-size:11px;color:#1e1e1e;border:1px solid #e3e3e3;border-radius:6px;padding:3px 6px;margin:0;background:#fff;outline:0;box-shadow:none}
+.proj-name:focus{border-color:#0D99FF}
 .why{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#a8a8a8}
 .row .ib{width:26px;height:26px}
 .ib{width:28px;height:28px;border-radius:6px;border:0;background:transparent;color:#5c5c5c;display:flex;align-items:center;justify-content:center;cursor:pointer;padding:0}
@@ -641,29 +646,44 @@ textarea::placeholder{color:#a3a3a3}
     draft.pin = h('div', { class: 'pin draft' }, h('div', { class: 'pin-b', text: initials(me) }));
     draft.pin.style.setProperty('--c', colorFor(me));
     pins.append(draft.pin);
-    let pick = null;
-    const ed = editor('Add a comment', submitDraft, () => {
-      const p = projects.find((x) => x.id === (pick ? pick.value : project));
-      return p ? p.people || [] : allPeople();
-    });
+    const picked = () => projects.find((p) => p.id === pick.value);
+    const ed = editor('Add a comment', submitDraft, () => { const p = picked(); return p ? p.people || [] : allPeople(); });
+    const post = (annotate) => { const t = ed.ta.value.trim(); if (t) submitDraft(t, ed.ta, annotate); else ed.ta.focus({ preventScroll: true }); };
     const draw = h('button', { class: 'ib', type: 'button', title: 'Post and draw on the screenshot  ⌘⏎' }, icon('pen', 15));
-    draw.addEventListener('click', () => { const t = ed.ta.value.trim(); if (t) submitDraft(t, ed.ta, true); else ed.ta.focus(); });
+    draw.addEventListener('click', () => post(true));
     ed.row.insertBefore(draw, ed.row.lastChild);
-    let reason = null;
-    if (projects.length) { // where it goes: the project for this site, else the last pick here; a pick is remembered
-      const option = (p) => h('option', { value: p.id, text: p.name + ' (' + p.key + ')' });
-      const servers = [...new Set(projects.map((p) => p.server || ''))]; // a host each when there are several
-      pick = h('select', { class: 'proj', title: 'Where this comment goes' },
-        h('option', { value: '', text: 'Keep on this Mac' }),
-        servers.length > 1
-          ? servers.map((s) => h('optgroup', { label: s }, projects.filter((p) => (p.server || '') === s).map(option)))
-          : projects.map(option));
-      pick.value = project || '';
-      reason = h('span', { class: 'why', text: why });
-      pick.addEventListener('change', () => { reason.hidden = true; ed.ta.focus({ preventScroll: true }); });
-    }
+    // Where it goes: the project for this site, else the last pick here; a pick is remembered. A new local project is
+    // called like the site unless you say otherwise, and made when the comment is posted.
+    const option = (p) => h('option', { value: p.id, text: p.local ? p.name : p.name + ' (' + p.key + ')' });
+    const servers = [...new Set(projects.map((p) => p.server || ''))]; // a heading each when there are several
+    const pick = h('select', { class: 'proj', title: 'Where this comment goes' },
+      h('option', { value: '', text: 'Keep on this Mac' }),
+      h('option', { value: NEW, text: 'New local project…' }),
+      servers.length > 1
+        ? servers.map((s) => h('optgroup', { label: s }, projects.filter((p) => (p.server || '') === s).map(option)))
+        : projects.map(option));
+    pick.value = project || '';
+    const reason = h('span', { class: 'why', text: why });
+    const site = location.hostname || 'Local project';
+    const name = h('input', { class: 'proj-name', type: 'text', maxlength: NAME_LENGTH, placeholder: site, title: 'On this Mac only, until you delete it' });
+    const naming = h('div', { class: 'dest-name', hidden: true }, name);
+    pick.addEventListener('change', () => {
+      reason.hidden = true;
+      naming.hidden = pick.value !== NEW;
+      scheduleLayout();
+      if (naming.hidden) { ed.ta.focus({ preventScroll: true }); return; }
+      name.value = site;
+      name.focus({ preventScroll: true });
+      name.select();
+    });
+    name.addEventListener('keydown', (ev) => {
+      if (ev.key !== 'Enter' || ev.isComposing) return;
+      ev.preventDefault();
+      post(ev.metaKey);
+    });
+    const rome = projects.some((p) => !p.local); // titles and labels are for Triage
     let ttl = null;
-    if (projects.length) { // a title for Triage once the first line gets too long to be one; stays while it has one
+    if (rome) { // a title for Triage once the first line gets too long to be one; stays while it has one
       ttl = h('input', { class: 'ttl', type: 'text', maxlength: 200, placeholder: 'Add a title', hidden: true,
         title: "The title in Triage; without one it's the comment's first line" });
       ed.ta.addEventListener('input', () => {
@@ -673,21 +693,23 @@ textarea::placeholder{color:#a3a3a3}
       ttl.addEventListener('keydown', (ev) => {
         if (ev.key !== 'Enter' || ev.isComposing) return;
         ev.preventDefault();
-        const t = ed.ta.value.trim();
-        if (t) submitDraft(t, ed.ta, ev.metaKey); else ed.ta.focus({ preventScroll: true });
+        post(ev.metaKey);
       });
     }
     let lf = null;
-    if (projects.length) {
-      const post = (annotate) => { const t = ed.ta.value.trim(); if (t) submitDraft(t, ed.ta, annotate); else ed.ta.focus({ preventScroll: true }); };
-      lf = labelField(() => { const p = projects.find((x) => x.id === pick.value); return p ? p.labels || [] : []; }, post);
-      const showLabels = () => { lf.box.hidden = !pick.value; scheduleLayout(); }; // labels only go along with a project
+    if (rome) {
+      lf = labelField(() => { const p = picked(); return p ? p.labels || [] : []; }, post);
+      const showLabels = () => { const p = picked(); lf.box.hidden = !p || !!p.local; scheduleLayout(); }; // labels only go along to Rome
       pick.addEventListener('change', showLabels);
       showLabels();
     }
-    card = h('div', { class: 'card composer' }, ttl, ed.row, ed.menu, lf && lf.box, lf && lf.menu, pick && h('div', { class: 'dest' }, h('span', { text: 'Send to' }), pick, reason));
+    card = h('div', { class: 'card composer' }, ttl, ed.row, ed.menu, lf && lf.box, lf && lf.menu, h('div', { class: 'dest' }, h('span', { text: 'Send to' }), pick, reason), naming);
     card._ta = ed.ta;
-    card._pick = pick;
+    card._dest = () => { // where it goes: a project's id, or the name of one to make; `label` for the toast
+      if (pick.value === NEW) { const n = name.value.trim() || site; return { id: null, create: n, label: n }; }
+      const p = picked();
+      return p ? { id: p.id, label: p.local ? p.name : p.key + ' Triage' } : { id: null };
+    };
     card._title = ttl;
     card._labels = lf;
     ui.append(card);
@@ -715,12 +737,12 @@ textarea::placeholder{color:#a3a3a3}
     const tempId = 'pending-' + Date.now();
     const r = d.el.getBoundingClientRect();
     const p = draftPoint();
-    const chosen = card && card._pick ? card._pick.value || null : undefined; // undefined: no picker shown
-    const title = card && card._title ? card._title.value.trim() : '';
-    const labels = card && card._labels ? card._labels.values() : [];
-    if (chosen !== undefined && chosen !== project) { project = chosen; why = ''; }
+    const to = card._dest();
+    const title = card._title ? card._title.value.trim() : '';
+    const labels = card._labels ? card._labels.values() : [];
+    if (to.create || to.id !== project) { project = to.id; why = ''; }
     emit('comment.create', {
-      tempId, text, title, labels, anchor: d.anchor, project: chosen,
+      tempId, text, title, labels, anchor: d.anchor, project: to.id, new_project: to.create,
       rect: { x: r.left, y: r.top, w: r.width, h: r.height },
       click: { x: p.x - scrollX, y: p.y - scrollY },
       screen: d.screen,
@@ -735,7 +757,7 @@ textarea::placeholder{color:#a3a3a3}
     endCapture(false);
     paint(e);
     scheduleLayout();
-    toast((chosen ? 'Comment posted · ' + chosen + ' Triage' : 'Comment posted') + (annotate ? ' · opening screenshot…' : ''));
+    toast('Comment posted' + (to.label ? ' · ' + to.label : '') + (annotate ? ' · opening screenshot…' : ''));
   }
 
   // ---------- threads (OV-8) ----------

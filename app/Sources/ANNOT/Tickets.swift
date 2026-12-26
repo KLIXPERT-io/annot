@@ -81,10 +81,16 @@ struct TicketLink {
     }
 }
 
-/// A project on one server as one string, "FLO@https://rome.example.com": keys are unique only per server.
+/// A project on one server as one string, "FLO@https://rome.example.com": keys are unique only per server. A local
+/// project is its ID at `local`, "loc_1a2b3c4d5e6f7a8b@local".
 /// The pickers, the default project and the picks per site keep these.
 enum ProjectRef {
+    static let local = "local"
+
     static func make(_ key: String, _ server: String) -> String { key + "@" + server }
+
+    /// The `LocalProject` it names; nil for one of Rome's.
+    static func localID(_ ref: String?) -> String? { ref.flatMap(split).flatMap { $0.server == local ? $0.key : nil } }
 
     static func split(_ ref: String) -> (key: String, server: String)? {
         guard let at = ref.firstIndex(of: "@") else { return nil }
@@ -292,16 +298,22 @@ final class Tickets: ObservableObject {
     static let shared = Tickets()
 
     struct Project: Identifiable, Hashable {
-        let server: String
-        let key: String
+        let server: String // `ProjectRef.local` for a local project
+        let key: String // its ID for a local project
         let name: String
-        let role: String? // yours in the project: "Admin", "Member"…
+        var role: String? // yours in the project: "Admin", "Member"…
         var domains: [String] = [] // the sites it's about, set in Rome: "acme.com", "*.acme.com"
         var people: [Person] = [] // who can be @mentioned: everyone who can browse the project
         var labels: [String] = [] // what the comment boxes suggest
         /// Keys are unique only per server (see `ProjectRef`).
         var id: String { ProjectRef.make(key, server) }
-        var host: String { Rome.host(server) }
+        var isLocal: Bool { server == ProjectRef.local }
+        /// What heads its group in the pickers.
+        var host: String { isLocal ? "Local Projects" : Rome.host(server) }
+        /// "Acme (ACM)", or just the name of a local project.
+        var title: String { isLocal ? name : "\(name) (\(key))" }
+        /// Where little fits: "ACM", or the name of a local project.
+        var short: String { isLocal ? name : key }
     }
 
     /// Who the token belongs to (GET /me).
@@ -722,10 +734,10 @@ final class Tickets: ObservableObject {
 
     // MARK: comments
 
-    /// A new comment: send it to the project picked in the comment box (a `ProjectRef`; nil keeps it local).
-    /// Safe from any thread.
+    /// A new comment: send it to the project picked in the comment box (a `ProjectRef`; nil or a local project keeps
+    /// it here). Safe from any thread.
     nonisolated static func autoSend(_ id: String, to project: String?) {
-        guard let project else { return }
+        guard let project, ProjectRef.localID(project) == nil else { return }
         Task { @MainActor in await shared.sync(id, to: project, announce: true) }
     }
 
@@ -1088,13 +1100,19 @@ final class Tickets: ObservableObject {
     }
 }
 
-/// Thread-safe copy of `Tickets.projects`, every server's, for the comment boxes. A project is a `ProjectRef` here.
+/// The projects a comment can go to, for the comment boxes: the local ones, then every server's (a thread-safe copy
+/// of `Tickets.projects`). A project is a `ProjectRef` here.
 final class ProjectChoices: @unchecked Sendable {
     private let lock = NSLock()
     private var items: [Tickets.Project] = []
 
-    var all: [Tickets.Project] { lock.withLock { items } }
+    var all: [Tickets.Project] { CommentStore.shared.localProjects.map(Tickets.Project.init) + lock.withLock { items } }
     func set(_ projects: [Tickets.Project]) { lock.withLock { items = projects } }
+
+    /// Where a comment went, for "Comment saved · …": "FLO Triage", a local project's name; nil when it's in none.
+    func destination(_ project: String?) -> String? {
+        all.first { $0.id == project }.map { $0.isLocal ? $0.name : $0.key + " Triage" }
+    }
 
     /// Who can be @mentioned in a comment for `project`; everyone in any project when it's not known.
     func people(in project: String?) -> [Tickets.Person] {
@@ -1157,15 +1175,14 @@ final class ProjectChoices: @unchecked Sendable {
         return all.first { $0.key == value }?.id
     }
 
-    /// For the web overlay: {projects: [{id, key, name, server, labels, people: [{handle, name, agent}]}], project_id: the
-    /// pick for this page, why}. `server` is the host when there are several, else "". `project` is the pick's key,
-    /// for overlays loaded before there were several.
+    /// For the web overlay: {projects: [{id, key, name, local, server, labels, people: [{handle, name, agent}]}],
+    /// project_id: the pick for this page, why}. `server` heads the group when there are several, else "". `project` is
+    /// the pick's key, for overlays loaded before there were several; a local one's key is for them too, "Name (local)".
     func overlayOptions(for place: String?) -> [String: Any] {
         let all = self.all
-        guard !all.isEmpty else { return [:] }
         let several = Set(all.map(\.server)).count > 1
         var o: [String: Any] = ["projects": all.map { p in
-            ["id": p.id, "key": p.key, "name": p.name, "server": several ? p.host : "", "labels": p.labels,
+            ["id": p.id, "key": p.isLocal ? "local" : p.key, "name": p.name, "local": p.isLocal, "server": several ? p.host : "", "labels": p.labels,
              "people": p.people.map { ["handle": $0.handle, "name": $0.name, "agent": $0.agent] }] as [String: Any]
         }]
         let pick = pick(for: place)
@@ -1176,7 +1193,12 @@ final class ProjectChoices: @unchecked Sendable {
     }
 }
 
-/// Projects by server, for the pickers: `host` names the server when there are several, nil with only one.
+extension Tickets.Project {
+    init(_ p: LocalProject) { self.init(server: ProjectRef.local, key: p.id, name: p.name) }
+}
+
+/// Projects by server, for the pickers, the local ones in a group of their own: `host` heads each group when there are
+/// several, nil with only one.
 struct ProjectGroup: Identifiable {
     let server: String
     let host: String?
@@ -1190,7 +1212,7 @@ struct ProjectGroup: Identifiable {
             else { out.append(ProjectGroup(server: p.server, host: nil, projects: [p])) }
         }
         guard out.count > 1 else { return out }
-        return out.map { ProjectGroup(server: $0.server, host: Rome.host($0.server), projects: $0.projects) }
+        return out.map { ProjectGroup(server: $0.server, host: $0.projects[0].host, projects: $0.projects) }
     }
 }
 

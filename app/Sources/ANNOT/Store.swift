@@ -25,6 +25,7 @@ struct Comment: Identifiable {
     var annotatedScreenshot: String? // the screenshot with them baked in
     var replies: [Reply] = []
     var ticket: TicketLink? // sent to Rome
+    var localProject: String? // the `LocalProject` it's in, by ID; none once it's in Rome
     var remote = false // made on another Mac, mirrored from Rome: replies and Resolve sync, the rest is its author's
     let pageKey: String? // web comments only
 
@@ -34,6 +35,10 @@ struct Comment: Identifiable {
     func anchor(_ key: String) -> String { anchor[key].map { "\($0)" } ?? "" }
     /// What to show and hand to an agent: the annotated screenshot if there is one.
     var bestScreenshot: String? { annotatedScreenshot ?? screenshot }
+    var files: [String] { [screenshot, annotatedScreenshot].compactMap { $0 } }
+    /// Its project as pickers and filters name it (see `ProjectRef`): Rome's, else the local one.
+    var projectRef: String? { ticket?.ref ?? localRef }
+    var localRef: String? { localProject.map { ProjectRef.make($0, ProjectRef.local) } }
 
     /// Where it was made: "client.com/pricing" or "Slack — #general".
     var place: String {
@@ -76,6 +81,7 @@ struct Comment: Identifiable {
         d["annotations"] = annotations.isEmpty ? nil : annotations
         d["annotated_screenshot_path"] = annotatedScreenshot
         d["ticket"] = ticket?.dict
+        d["local_project"] = localProject
         d["title"] = title.isEmpty ? nil : title
         d["details"] = details.isEmpty ? nil : details
         d["labels"] = labels.isEmpty ? nil : labels
@@ -99,6 +105,24 @@ struct Comment: Identifiable {
         details = d["details"] as? String ?? ""
         labels = d["labels"] as? [String] ?? []
         remote = d["remote"] as? Bool ?? false
+        localProject = d["local_project"] as? String
+    }
+}
+
+/// A project on this Mac only, for work that has none in Rome: it collects comments until they're copied to an agent,
+/// and goes with them when it's deleted.
+struct LocalProject: Identifiable, Hashable {
+    static let maxLength = 60
+
+    let id: String
+    var name: String
+    let createdAt: Date
+    var ref: String { ProjectRef.make(id, ProjectRef.local) }
+
+    /// A typed name on one line, at most 60 characters; nil when blank.
+    static func clean(_ name: String) -> String? {
+        let s = name.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(maxLength).trimmingCharacters(in: .whitespaces)
+        return s.isEmpty ? nil : s
     }
 }
 
@@ -126,11 +150,14 @@ final class CommentStore: ObservableObject, @unchecked Sendable {
 
     /// All comments, newest first (main thread).
     @Published private(set) var all: [Comment] = []
+    /// The local projects, newest first (main thread).
+    @Published private(set) var projects: [LocalProject] = []
     /// Called with the page key of a changed web comment, so the bridge can refresh that tab.
     var onChange: ((String) -> Void)?
 
     private let lock = NSLock()
     private var items: [String: Comment] = [:]
+    private var local: [LocalProject] = [] // newest first
     private var db: OpaquePointer?
 
     private init() {
@@ -145,6 +172,9 @@ final class CommentStore: ObservableObject, @unchecked Sendable {
     /// Current state, unlike `all`, which reaches the main thread a moment later.
     var snapshot: [Comment] { lock.withLock { Array(items.values) } }
 
+    /// The same for `projects`.
+    var localProjects: [LocalProject] { lock.withLock { local } }
+
     func comments(forURL url: String) -> [Comment] {
         let key = Self.pageKey(url)
         return lock.withLock { items.values.filter { $0.pageKey == key } }
@@ -152,15 +182,16 @@ final class CommentStore: ObservableObject, @unchecked Sendable {
 
     // MARK: writes
 
+    /// `project` is the comment box's pick, a `ProjectRef`: a local project keeps the comment, Rome's are for `Tickets`.
     @discardableResult
-    func create(text: String, title: String = "", labels: [String] = [], anchor: [String: Any], tempId: String? = nil) -> Comment {
-        let project = (anchor["url"] as? String).flatMap { URL(string: $0)?.host } ?? anchor["bundle_id"] as? String
-        var c = Comment(id: "cmt_" + String(UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "").prefix(16)),
-                        tempId: tempId, author: Settings.authorName, text: text, status: "open", createdAt: Date(),
-                        projectID: project, anchor: anchor)
+    func create(text: String, title: String = "", labels: [String] = [], anchor: [String: Any], tempId: String? = nil, project: String? = nil) -> Comment {
+        let site = (anchor["url"] as? String).flatMap { URL(string: $0)?.host } ?? anchor["bundle_id"] as? String
+        var c = Comment(id: Self.newID("cmt_"), tempId: tempId, author: Settings.authorName, text: text, status: "open", createdAt: Date(),
+                        projectID: site, anchor: anchor)
         c.title = title
         c.labels = Array(Labels.clean(labels).prefix(Labels.maxCount))
         lock.withLock {
+            c.localProject = ProjectRef.localID(project).flatMap { id in local.contains { $0.id == id } ? id : nil }
             items[c.id] = c
             save(c)
         }
@@ -200,6 +231,7 @@ final class CommentStore: ObservableObject, @unchecked Sendable {
         applyRemote(id) { c in
             guard (c.ticket?.dict as NSDictionary?) != (link.dict as NSDictionary) else { return false }
             c.ticket = link
+            if link.noteID != nil { c.localProject = nil } // it's in Rome's project from now on
             return true
         }
     }
@@ -232,15 +264,19 @@ final class CommentStore: ObservableObject, @unchecked Sendable {
         }
     }
 
-    func delete(_ id: String) {
-        let removed: Comment? = lock.withLock {
-            guard let c = items.removeValue(forKey: id) else { return nil }
-            run("DELETE FROM comments WHERE id = ?", [id])
-            return c
+    func delete(_ id: String) { delete([id]) }
+
+    func delete(_ ids: Set<String>) {
+        let removed: [Comment] = lock.withLock {
+            let found = ids.compactMap { items.removeValue(forKey: $0) }
+            run("BEGIN")
+            for c in found { run("DELETE FROM comments WHERE id = ?", [c.id]) }
+            run("COMMIT")
+            return found
         }
-        guard let removed else { return }
-        for path in [removed.screenshot, removed.annotatedScreenshot].compactMap({ $0 }) { try? FileManager.default.removeItem(atPath: path) }
-        publish(removed.pageKey)
+        guard !removed.isEmpty else { return }
+        for path in removed.flatMap(\.files) { try? FileManager.default.removeItem(atPath: path) }
+        publish(Set(removed.compactMap(\.pageKey)))
     }
 
     private func update(_ id: String, _ change: (inout Comment) -> Void) {
@@ -254,10 +290,67 @@ final class CommentStore: ObservableObject, @unchecked Sendable {
         if let changed { publish(changed.pageKey) }
     }
 
-    private func publish(_ pageKey: String?) {
-        let snapshot = lock.withLock { items.values.sorted { $0.createdAt > $1.createdAt } }
-        DispatchQueue.main.async { self.all = snapshot }
-        if let pageKey { onChange?(pageKey) }
+    private func publish(_ pageKey: String?) { publish(Set([pageKey].compactMap { $0 })) }
+
+    private func publish(_ pageKeys: Set<String>) {
+        let (comments, projects) = lock.withLock { (items.values.sorted { $0.createdAt > $1.createdAt }, local) }
+        DispatchQueue.main.async {
+            self.all = comments
+            if self.projects != projects { self.projects = projects }
+        }
+        for key in pageKeys { onChange?(key) }
+    }
+
+    // MARK: local projects
+
+    /// The local project with this name, made if there's none yet: the same name twice is the same project.
+    @discardableResult
+    func project(named name: String) -> LocalProject {
+        let p: LocalProject = lock.withLock {
+            if let p = local.first(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) { return p }
+            let p = LocalProject(id: Self.newID("loc_"), name: name, createdAt: Date())
+            local.insert(p, at: 0)
+            run("INSERT INTO projects (id, name, created_at) VALUES (?, ?, ?)", [p.id, p.name, ISO.string(p.createdAt)])
+            return p
+        }
+        publish(nil)
+        return p
+    }
+
+    /// false when another project has that name already.
+    func renameProject(_ id: String, to name: String) -> Bool {
+        let renamed: Bool = lock.withLock {
+            guard !local.contains(where: { $0.id != id && $0.name.caseInsensitiveCompare(name) == .orderedSame }),
+                  let i = local.firstIndex(where: { $0.id == id }) else { return false }
+            local[i].name = name
+            run("UPDATE projects SET name = ? WHERE id = ?", [name, id])
+            return true
+        }
+        if renamed { publish(nil) }
+        return renamed
+    }
+
+    /// The project with every comment in it, their replies and screenshots. Nothing else has them.
+    func deleteProject(_ id: String) {
+        lock.withLock { // first, so nothing new goes in
+            local.removeAll { $0.id == id }
+            run("DELETE FROM projects WHERE id = ?", [id])
+        }
+        delete(Set(snapshot.filter { $0.localProject == id }.map(\.id)))
+        publish(nil)
+        Settings.projectGone(ProjectRef.make(id, ProjectRef.local))
+    }
+
+    /// Puts comments into a local project, or with nil in none. Those in Rome stay as they are; one that couldn't be
+    /// sent there yet isn't sent anymore.
+    func move(_ ids: Set<String>, to project: String?) {
+        for id in ids {
+            update(id) { c in
+                guard c.ticket?.noteID == nil else { return }
+                c.localProject = project
+                c.ticket = nil
+            }
+        }
     }
 
     // MARK: SQLite
@@ -273,18 +366,17 @@ final class CommentStore: ObservableObject, @unchecked Sendable {
               id TEXT PRIMARY KEY, page_key TEXT, status TEXT, created_at TEXT, data TEXT NOT NULL)
             """)
         run("CREATE INDEX IF NOT EXISTS comments_page ON comments(page_key)")
+        run("CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at TEXT)")
         // Screenshot paths are stored absolute.
         if let legacy { run("UPDATE comments SET data = replace(data, ?, ?)", [legacy.path + "/", Self.directory.path + "/"]) }
 
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, "SELECT data FROM comments", -1, &stmt, nil) == SQLITE_OK else { return }
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            guard let text = sqlite3_column_text(stmt, 0),
-                  let obj = try? JSONSerialization.jsonObject(with: Data(String(cString: text).utf8)) as? [String: Any],
-                  let c = Comment(dict: obj) else { continue }
+        for row in rows("SELECT data FROM comments") {
+            guard let obj = try? JSONSerialization.jsonObject(with: Data(row[0].utf8)) as? [String: Any], let c = Comment(dict: obj) else { continue }
             items[c.id] = c
         }
-        sqlite3_finalize(stmt)
+        local = rows("SELECT id, name, created_at FROM projects ORDER BY created_at DESC").map {
+            LocalProject(id: $0[0], name: $0[1], createdAt: ISO.date($0[2]) ?? Date())
+        }
     }
 
     /// Before ANNOT the app was "Klixpert Comments": its folder moves over on the first launch.
@@ -312,6 +404,22 @@ final class CommentStore: ObservableObject, @unchecked Sendable {
         }
         sqlite3_step(stmt)
         sqlite3_finalize(stmt)
+    }
+
+    /// Every row of a query, its columns as text.
+    private func rows(_ sql: String) -> [[String]] {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        var out: [[String]] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            out.append((0..<sqlite3_column_count(stmt)).map { i in sqlite3_column_text(stmt, i).map { String(cString: $0) } ?? "" })
+        }
+        return out
+    }
+
+    private static func newID(_ prefix: String) -> String {
+        prefix + String(UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "").prefix(16))
     }
 
     // MARK: page identity

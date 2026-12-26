@@ -246,8 +246,9 @@ final class NativeCapture {
     private func openComposer(for t: AXTarget, in view: CaptureView) {
         let pad: CGFloat = 24, size = CGSize(width: 360 + pad * 2, height: 480 + pad * 2) // room for the title, the labels and a list
         let pick = Tickets.choices.pick(for: ProjectChoices.place(url: t.url, bundleID: t.bundleID))
-        let host = FirstClickHostingView(rootView: NativeComposer(author: Settings.authorName, context: t.summary, projects: Tickets.choices.all,
-                                                                  project: pick.project, why: pick.why,
+        let site = URL(string: t.url)?.host ?? t.appName
+        let host = FirstClickHostingView(rootView: NativeComposer(author: Settings.authorName, context: t.summary, site: site,
+                                                                  projects: Tickets.choices.all, project: pick.project, why: pick.why,
                                                                   onSubmit: { [weak self] in self?.submit($0, title: $1, labels: $2, annotate: $3, project: $4) }))
         guard let window = view.window else { return }
         let local = window.convertFromScreen(CGRect(origin: CGPoint(x: click.x, y: Self.primaryHeight - click.y), size: .zero)).origin
@@ -271,9 +272,9 @@ final class NativeCapture {
             "frame": ["x": t.frame.minX, "y": t.frame.minY, "w": t.frame.width, "h": t.frame.height],
         ]
         if !t.url.isEmpty { anchor["url"] = t.url }
-        let comment = CommentStore.shared.create(text: text, title: title, labels: labels, anchor: anchor)
-        if !Tickets.choices.all.isEmpty { Settings.chooseProject(project, at: ProjectChoices.place(url: t.url, bundleID: t.bundleID)) }
-        HUD.show(project.flatMap(ProjectRef.split).map { "Comment saved · \($0.key) Triage" } ?? "Comment saved")
+        let comment = CommentStore.shared.create(text: text, title: title, labels: labels, anchor: anchor, project: project)
+        Settings.chooseProject(project, at: ProjectChoices.place(url: t.url, bundleID: t.bundleID))
+        HUD.show(["Comment saved", Tickets.choices.destination(project)].compactMap { $0 }.joined(separator: " · "))
         Task.detached {
             if let png = await Screenshot.region(around: t.frame, click: click) {
                 CommentStore.shared.attachScreenshot(png, to: comment.id)
@@ -385,7 +386,8 @@ struct HintPill: View {
 struct NativeComposer: View {
     let author: String
     let context: String
-    let projects: [Tickets.Project] // empty: not connected, no picker
+    let site: String // the page's host or the app: what a new local project is called unless you say otherwise
+    let projects: [Tickets.Project]
     @State var project: String? // a `ProjectRef`; nil keeps the comment on this Mac
     @State var why: String? // why it's this project ("last used in this app"); nil for the default or once changed
     let onSubmit: (String, String, [String], Bool, String?) -> Void // text, title, labels, draw on the screenshot, project
@@ -393,13 +395,17 @@ struct NativeComposer: View {
     @State private var title = ""
     @State private var labels: [String] = []
     @State private var labelDraft = ""
+    @State private var newProject: String? // the name of a new local project, made on posting; nil: `project` it is
     @State private var mention = MentionState()
     @FocusState private var focused: Bool
+    @FocusState private var naming: Bool
 
+    /// The project picked, when it's one of Rome's: titles and labels are for Triage.
+    private var romeProject: String? { newProject == nil && ProjectRef.localID(project) == nil ? project : nil }
     private var canSend: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     /// A title for Triage once the first line gets too long to be one; stays while it has one.
     private var asksTitle: Bool {
-        !projects.isEmpty && (!title.isEmpty || (text.split(whereSeparator: \.isNewline).first?.count ?? 0) > Comment.titleAfter)
+        projects.contains { !$0.isLocal } && (!title.isEmpty || (text.split(whereSeparator: \.isNewline).first?.count ?? 0) > Comment.titleAfter)
     }
 
     var body: some View {
@@ -458,29 +464,12 @@ struct NativeComposer: View {
                         .lineLimit(1).truncationMode(.middle)
                         .padding(.horizontal, 12).padding(.vertical, 7)
                 }
-                if project != nil {
+                if romeProject != nil {
                     Divider()
                     LabelField(labels: $labels, draft: $labelDraft, known: Tickets.choices.labels(in: project), onPost: { send() })
                 }
-                if !projects.isEmpty {
-                    Divider()
-                    HStack(spacing: 6) {
-                        Text("Send to").foregroundStyle(.secondary).fixedSize()
-                        Menu {
-                            Button("Keep on this Mac") { project = nil; why = nil }
-                            Divider()
-                            ProjectMenuItems(projects: projects) { project = $0.id; why = nil }
-                        } label: {
-                            Text(projects.first { $0.id == project }.map { "\($0.name) (\($0.key))" } ?? "Keep on this Mac")
-                        }
-                        .menuStyle(.borderlessButton)
-                        .fixedSize()
-                        if let why { Text(why).foregroundStyle(.tertiary).lineLimit(1).truncationMode(.tail) }
-                        Spacer(minLength: 0)
-                    }
-                    .font(.system(size: 11))
-                    .padding(.horizontal, 12).padding(.vertical, 6)
-                }
+                Divider()
+                destination
             }
             .frame(width: 300)
             .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(.white))
@@ -493,11 +482,53 @@ struct NativeComposer: View {
         .onAppear { DispatchQueue.main.async { focused = true } }
     }
 
+    private var destination: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text("Send to").foregroundStyle(.secondary).fixedSize()
+                Menu {
+                    Button("Keep on this Mac") { pick(nil) }
+                    Button("New local project…") {
+                        newProject = site
+                        DispatchQueue.main.async { naming = true }
+                    }
+                    Divider()
+                    ProjectMenuItems(projects: projects) { pick($0.id) }
+                } label: {
+                    Text(newProject != nil ? "New local project" : (projects.first { $0.id == project }?.title ?? "Keep on this Mac").shortened(to: 30))
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                if newProject == nil, let why { Text(why).foregroundStyle(.tertiary).lineLimit(1).truncationMode(.tail) }
+                Spacer(minLength: 0)
+            }
+            if newProject != nil {
+                TextField(site, text: Binding(get: { newProject ?? "" }, set: { newProject = $0 }))
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.small)
+                    .focused($naming)
+                    .onSubmit { canSend ? send() : (focused = true) }
+                    .help("On this Mac only, until you delete it")
+            }
+        }
+        .font(.system(size: 11))
+        .padding(.horizontal, 12).padding(.vertical, 6)
+    }
+
+    private func pick(_ ref: String?) {
+        project = ref
+        newProject = nil
+        why = nil
+    }
+
     private func send(annotate: Bool = false) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return }
         // A label still being typed counts: posting is the last chance to add it.
         let all = labels + Labels.parse(labelDraft, known: Tickets.choices.labels(in: project))
-        if !t.isEmpty { onSubmit(t, title.trimmingCharacters(in: .whitespacesAndNewlines), all, annotate, project) }
+        let made = newProject.flatMap { LocalProject.clean($0) ?? LocalProject.clean(site) ?? "Local project" }
+            .map { CommentStore.shared.project(named: $0).ref }
+        onSubmit(t, title.trimmingCharacters(in: .whitespacesAndNewlines), all, annotate, made ?? project)
     }
 
     private func complete(_ p: Tickets.Person) {

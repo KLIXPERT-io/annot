@@ -15,6 +15,7 @@ struct InboxView: View {
     @State private var query = ""
     @State private var selection: Set<String> = []
     @State private var pendingDelete: Set<String> = []
+    @State private var deletingProject: LocalProject?
 
     private var visible: [Comment] {
         store.all.filter { c in
@@ -22,7 +23,7 @@ struct InboxView: View {
             switch projectFilter {
             case Self.allProjects: break
             case Self.localOnly: if c.ticket != nil { return false }
-            default: if c.ticket?.ref != projectFilter { return false }
+            default: if c.ticket?.ref != projectFilter && c.localRef != projectFilter { return false }
             }
             guard !query.isEmpty else { return true }
             return [c.title, c.text, c.details, c.author, c.place].contains { $0.localizedCaseInsensitiveContains(query) }
@@ -30,10 +31,13 @@ struct InboxView: View {
         }
     }
 
-    /// Projects to filter by: the connected ones, plus any that comments were sent to. With several servers, each
+    /// The local project the list shows, if it's one.
+    private var localProject: LocalProject? { store.projects.first { $0.ref == projectFilter } }
+
+    /// Rome's projects to filter by: the connected ones, plus any that comments were sent to. With several servers, each
     /// says which it's on.
     private var projectKeys: [(key: String, name: String)] {
-        var out = tickets.projects.map { (ref: $0.id, name: "\($0.name) (\($0.key))", server: $0.server) }
+        var out = tickets.projects.map { (ref: $0.id, name: $0.title, server: $0.server) }
         for ref in Set(store.all.compactMap { $0.ticket?.ref }).sorted() where !out.contains(where: { $0.ref == ref }) {
             let p = ProjectRef.split(ref)
             out.append((ref, p?.key ?? ref, p?.server ?? ""))
@@ -54,7 +58,7 @@ struct InboxView: View {
                         }
                         .pickerStyle(.segmented)
                         .labelsHidden()
-                        if !projectKeys.isEmpty { projectMenu }
+                        projectMenu
                     }
                     TextField("Search", text: $query)
                         .textFieldStyle(.roundedBorder)
@@ -65,15 +69,20 @@ struct InboxView: View {
                 if visible.isEmpty {
                     VStack(spacing: 6) {
                         Spacer()
-                        Text(query.isEmpty && projectFilter == Self.allProjects
-                             ? "No \(filter == .all ? "" : filter.rawValue.lowercased() + " ")comments" : "No matches")
+                        Text(query.isEmpty ? "No \(filter == .all ? "" : filter.rawValue.lowercased() + " ")comments" : "No matches")
                             .foregroundStyle(.secondary)
+                        if query.isEmpty, let p = localProject {
+                            Text("To add some, choose “\(p.name)” under Send to in the comment box.")
+                                .font(.system(size: 11)).foregroundStyle(.tertiary)
+                                .multilineTextAlignment(.center)
+                        }
                         Spacer()
                     }
+                    .padding(.horizontal, 24)
                     .frame(maxWidth: .infinity)
                 } else {
                     List(visible, selection: $selection) { c in
-                        CommentRow(comment: c) { pendingDelete = targets(c.id) }
+                        CommentRow(comment: c, project: store.projects.first { $0.id == c.localProject }?.name) { pendingDelete = targets(c.id) }
                             .listRowInsets(EdgeInsets(top: 0, leading: 6, bottom: 0, trailing: 6))
                             .swipeActions { Button("Delete", role: .destructive) { pendingDelete = [c.id] } }
                     }
@@ -83,6 +92,8 @@ struct InboxView: View {
                         if !ids.isEmpty { actions(for: ids) }
                     }
                     .onDeleteCommand { if !selection.isEmpty { pendingDelete = selection } }
+                    Divider()
+                    copyBar
                 }
             }
             .frame(width: 340)
@@ -112,7 +123,7 @@ struct InboxView: View {
         .confirmationDialog(pendingDelete.count == 1 ? "Delete this comment?" : "Delete \(pendingDelete.count) comments?",
                             isPresented: Binding(get: { !pendingDelete.isEmpty }, set: { if !$0 { pendingDelete = [] } })) {
             Button("Delete", role: .destructive) {
-                for id in pendingDelete { store.delete(id) }
+                store.delete(pendingDelete)
                 pendingDelete = []
             }
         } message: {
@@ -120,6 +131,32 @@ struct InboxView: View {
                  ? "Removed from this Mac with replies and screenshots. What was sent to Rome stays there."
                  : "Removed from this Mac with replies and screenshots.")
         }
+        .confirmationDialog("Delete “\(deletingProject?.name ?? "")”?",
+                            isPresented: Binding(get: { deletingProject != nil }, set: { if !$0 { deletingProject = nil } }),
+                            presenting: deletingProject) { p in
+            Button("Delete Project", role: .destructive) {
+                store.deleteProject(p.id)
+                projectFilter = Self.allProjects
+            }
+        } message: { p in
+            let n = store.all.filter { $0.localProject == p.id }.count
+            Text(n == 0 ? "It has no comments."
+                 : "\(n == 1 ? "Its comment goes" : "Its \(n) comments go") with it, replies and screenshots included. They're only on this Mac, so this can't be undone.")
+        }
+    }
+
+    /// Everything the list shows, for an agent.
+    private var copyBar: some View {
+        HStack {
+            Text(Comment.count(visible.count)).foregroundStyle(.secondary)
+            Spacer()
+            Button { Comment.copy(visible) } label: { Label("Copy All for Agent", systemImage: "doc.on.doc") }
+                .keyboardShortcut("c", modifiers: [.command, .shift])
+                .help("Every comment listed here as one Markdown document, with the element, its selector and the screenshot's path  ⇧⌘C")
+        }
+        .font(.system(size: 11))
+        .controlSize(.small)
+        .padding(.horizontal, 10).padding(.vertical, 7)
     }
 
     private var projectMenu: some View {
@@ -127,13 +164,23 @@ struct InboxView: View {
             Picker("Project", selection: $projectFilter) {
                 Text("All Projects").tag(Self.allProjects)
                 Text("Only on This Mac").tag(Self.localOnly)
-                Divider()
-                ForEach(projectKeys, id: \.key) { Text($0.name).tag($0.key) }
+                if !store.projects.isEmpty {
+                    Section("Local Projects") { ForEach(store.projects) { Text($0.name).tag($0.ref) } }
+                }
+                if !projectKeys.isEmpty {
+                    Section("Rome") { ForEach(projectKeys, id: \.key) { Text($0.name).tag($0.key) } }
+                }
             }
-            .pickerStyle(.inline)
+            .pickerStyle(.inline) // brings its own separators
             .labelsHidden()
+            Button("New Local Project…") { if let p = ProjectPrompt.start() { projectFilter = p.ref } }
+            if let p = localProject {
+                Button("Rename “\(p.name)”…") { rename(p) }
+                Button("Delete “\(p.name)”…", role: .destructive) { deletingProject = p }
+            }
         } label: {
-            Label(projectFilter == Self.allProjects ? "All" : projectFilter == Self.localOnly ? "Mac" : ProjectRef.split(projectFilter)?.key ?? projectFilter,
+            Label(projectFilter == Self.allProjects ? "All" : projectFilter == Self.localOnly ? "Mac"
+                  : (localProject?.name ?? ProjectRef.split(projectFilter)?.key ?? projectFilter).shortened(to: 16),
                   systemImage: "line.3.horizontal.decrease")
         }
         .menuStyle(.borderlessButton)
@@ -142,12 +189,22 @@ struct InboxView: View {
         .help("Show comments of one project")
     }
 
+    private func rename(_ p: LocalProject) {
+        guard let name = ProjectPrompt.name("Rename “\(p.name)”", button: "Rename", current: p.name) else { return }
+        if !store.renameProject(p.id, to: name) { HUD.show("There's already a local project called “\(name)”", isError: true) }
+    }
+
     /// The row's comment, or the whole selection when the row is part of it.
     private func targets(_ id: String) -> Set<String> { selection.contains(id) ? selection : [id] }
 
     @ViewBuilder
     private func actions(for ids: Set<String>) -> some View {
         let items = store.all.filter { ids.contains($0.id) }
+        Button { Comment.copy(items) } label: { Label("Copy for Agent", systemImage: "doc.on.doc") }
+        if items.contains(where: { $0.ticket?.noteID == nil }) {
+            Menu { SendMenuItems(comments: items) } label: { Label("Send to", systemImage: "tray.and.arrow.down") }
+                .fixedSize()
+        }
         if items.contains(where: \.isOpen) {
             Button { for c in items where c.isOpen { store.setStatus(c.id, "resolved") } } label: {
                 Label(items.count == 1 ? "Resolve" : "Resolve All", systemImage: "checkmark.circle")
@@ -166,6 +223,7 @@ struct InboxView: View {
 
 private struct CommentRow: View {
     let comment: Comment
+    let project: String? // its local project's name
     let onDelete: () -> Void
     @State private var hover = false
 
@@ -181,8 +239,8 @@ private struct CommentRow: View {
                         Image(systemName: "checkmark.circle.fill").font(.system(size: 10)).foregroundStyle(.green)
                     }
                     Spacer(minLength: 0)
-                    if let key = comment.ticket?.issueKey ?? comment.ticket?.project {
-                        Text(key)
+                    if let key = comment.ticket?.issueKey ?? comment.ticket?.project ?? project {
+                        Text(key.shortened(to: 20))
                             .font(.system(size: 9, weight: .semibold))
                             .padding(.horizontal, 4).padding(.vertical, 1)
                             .background(RoundedRectangle(cornerRadius: 3).fill(Color.secondary.opacity(0.12)))
@@ -378,22 +436,40 @@ private struct CommentDetail: View {
     private func copyJSON() {
         guard let data = try? JSONSerialization.data(withJSONObject: comment.dict, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
         else { return }
-        copy(String(decoding: data, as: UTF8.self))
+        Clipboard.copy(String(decoding: data, as: UTF8.self))
     }
 
-    private func copyMarkdown() { copy(comment.markdown) }
+    private func copyMarkdown() { Clipboard.copy(comment.markdown) }
+}
 
-    private func copy(_ s: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(s, forType: .string)
-        HUD.show("Copied")
+/// Where to send comments that aren't in Rome: a local project, or a Rome project's Triage queue. Any that are in Rome
+/// already stay there.
+private struct SendMenuItems: View {
+    let comments: [Comment]
+    @ObservedObject private var store = CommentStore.shared
+    @ObservedObject private var tickets = Tickets.shared
+
+    var body: some View {
+        let here = comments.filter { $0.ticket?.noteID == nil }.sorted { $0.createdAt < $1.createdAt }
+        let ids = Set(here.map(\.id))
+        Button("New Local Project…") { if let p = ProjectPrompt.create() { store.move(ids, to: p.id) } }
+        if here.contains(where: { $0.localProject != nil }) {
+            Button("No Project") { store.move(ids, to: nil) }
+        }
+        Divider()
+        ProjectMenuItems(projects: store.projects.map(Tickets.Project.init) + tickets.projects) { p in
+            if p.isLocal { store.move(ids, to: p.key); return }
+            Task { for c in here { await tickets.sync(c.id, to: p.id) } } // one after the other, so Triage has them in order
+        }
     }
 }
 
-/// The comment's note in a project's Triage queue (or the issue it became), or a menu to send it there.
+/// The comment's note in a project's Triage queue (or the issue it became), or a menu to send it there or to a local
+/// project.
 private struct TicketBadge: View {
     let comment: Comment
     @ObservedObject private var tickets = Tickets.shared
+    @ObservedObject private var store = CommentStore.shared
 
     var body: some View {
         if let t = comment.ticket, t.noteID != nil {
@@ -408,16 +484,19 @@ private struct TicketBadge: View {
             .font(.system(size: 11, weight: .medium))
             .foregroundStyle(.secondary)
             .help((t.issueKey != nil ? "Triaged into \(t.issueKey!)" : "In the Triage queue of \(t.project)") + " on \(Rome.host(t.server))")
-        } else if tickets.isConnected {
+        } else {
             HStack(spacing: 4) {
                 if let e = comment.ticket?.error {
                     Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange).help(e)
                 }
-                Menu(comment.ticket?.error != nil ? "Not sent" : "Send to Triage…") {
-                    ProjectMenuItems(projects: tickets.projects) { p in Task { await tickets.sync(comment.id, to: p.id) } }
+                Menu(comment.ticket?.error != nil ? "Not sent"
+                     : store.projects.first { $0.id == comment.localProject }?.name.shortened(to: 18) ?? "Send to…") {
+                    SendMenuItems(comments: [comment])
                 }
                 .menuStyle(.borderlessButton)
+                .controlSize(.small)
                 .fixedSize()
+                .help(comment.localProject != nil ? "In a local project, only on this Mac" : "Send it to a local project or to Rome")
             }
             .font(.system(size: 11))
         }
@@ -588,6 +667,23 @@ extension Comment {
                     ("Path", AXNames.path(anchor("ax_path")), false)]
         }
         return rows.filter { !$0.1.trimmingCharacters(in: .whitespaces).isEmpty }
+    }
+
+    static func count(_ n: Int) -> String { n == 1 ? "1 comment" : "\(n) comments" }
+
+    /// Several comments as one Markdown document for an agent to work through: oldest first, numbered, under their
+    /// project's name when they're all in one.
+    static func markdown(_ comments: [Comment]) -> String {
+        let refs = Set(comments.map(\.projectRef))
+        let project = refs.count == 1 ? Tickets.choices.all.first { $0.id == refs.first }?.name : nil
+        let sections = comments.sorted { $0.createdAt < $1.createdAt }.enumerated().map { i, c in
+            "## \(i + 1). \(c.title.isEmpty ? c.place : c.title)\n\n" + c.markdown
+        }
+        return (["# " + [project, count(comments.count)].compactMap { $0 }.joined(separator: ": ")] + sections).joined(separator: "\n\n") + "\n"
+    }
+
+    static func copy(_ comments: [Comment]) {
+        Clipboard.copy(markdown(comments), saying: "Copied \(count(comments.count)): paste \(comments.count == 1 ? "it" : "them") to your agent")
     }
 
     /// The comment as a Markdown snippet to paste into an issue, a PR or an agent prompt.

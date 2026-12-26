@@ -103,7 +103,52 @@ enum HUD {
     }
 }
 
-/// Menu items for the projects, under their server's name when there are several.
+extension String {
+    /// Cut to `n` characters with an ellipsis, for labels that don't truncate themselves.
+    func shortened(to n: Int) -> String { count > n ? prefix(n - 1).trimmingCharacters(in: .whitespaces) + "…" : self }
+}
+
+enum Clipboard {
+    static func copy(_ s: String, saying message: String = "Copied") {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(s, forType: .string)
+        HUD.show(message)
+    }
+}
+
+/// Asks for a local project's name.
+enum ProjectPrompt {
+    /// nil when cancelled or left blank.
+    static func name(_ title: String, button: String, current: String = "") -> String? {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = "It stays on this Mac. Collect comments in it, copy them all to an agent, and delete it when you're done."
+        let field = NSTextField(string: current)
+        field.frame = CGRect(x: 0, y: 0, width: 260, height: 24)
+        field.placeholderString = "Name"
+        alert.accessoryView = field
+        alert.addButton(withTitle: button)
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = field
+        NSApp.activate()
+        return alert.runModal() == .alertFirstButtonReturn ? LocalProject.clean(field.stringValue) : nil
+    }
+
+    /// A new local project, or the one that has that name already.
+    static func create() -> LocalProject? {
+        name("New Local Project", button: "Create").map { CommentStore.shared.project(named: $0) }
+    }
+
+    /// The same, to collect in from now on: it becomes the default.
+    static func start() -> LocalProject? {
+        guard let p = create() else { return nil }
+        Settings.shared.ticketsProject = p.ref
+        HUD.show("Default project: \(p.name)")
+        return p
+    }
+}
+
+/// Menu items for the projects, under their server's name when there are several groups.
 struct ProjectMenuItems: View {
     let projects: [Tickets.Project]
     let action: (Tickets.Project) -> Void
@@ -119,6 +164,6 @@ struct ProjectMenuItems: View {
     }
 
     private func items(_ projects: [Tickets.Project]) -> some View {
-        ForEach(projects) { p in Button("\(p.name) (\(p.key))") { action(p) } }
+        ForEach(projects) { p in Button(p.title) { action(p) } }
     }
 }
